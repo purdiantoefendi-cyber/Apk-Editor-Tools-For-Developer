@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: DianTk <bot@github.action.com>
-Date: Wed, 2 Dec 2026 19:45:00 +0700
-Subject: [PATCH] arm64: dts: mt6768: Balanced OC CPU (2100/2400-500 MHz) & GPU (1200 MHz)
+Date: Thu, 3 Dec 2026 18:10:00 +0700
+Subject: [PATCH] arm64: dts: mt6768: OC CPU (Little 2100MHz, Big 2400-500MHz) & GPU (1200MHz)
 
 ---
  arch/arm64/boot/dts/mediatek/mt6768.dts       | 288 +++++++++---------
  drivers/cpufreq/mediatek-cpufreq.c            |   8 +-
- .../gpufreq/mt6768/mtk_gpufreq_core.h         |  32 +-
+ .../gpufreq/mt6768/mtk_gpufreq_core.h         |  96 +++---
  .../mach/mt6768/mtk_cpufreq_opp_pv_table.h    |  28 +-
  .../src/mach/mt6768/mtk_cpufreq_opp_table.h   |  66 ++--
- .../upower_v2/mtk_unified_power_data_mt6768.h |  20 +-
- 6 files changed, 232 insertions(+), 210 deletions(-)
+ .../upower_v2/mtk_unified_power_data_mt6768.h |  24 +-
+ 6 files changed, 261 insertions(+), 249 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/mediatek/mt6768.dts b/arch/arm64/boot/dts/mediatek/mt6768.dts
-index adf7d34ff..8c4e12a91 100644
+index adf7d34ff1332fccbca9b3f8ac170c2e3e855ae8..9f82c4e1b2d7a40153c6e89204b7a1d5e3f60912 100644
 --- a/arch/arm64/boot/dts/mediatek/mt6768.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6768.dts
 @@ -37,143 +37,143 @@ page_owner=on loop.max_part=7";
@@ -87,14 +87,16 @@ index adf7d34ff..8c4e12a91 100644
  			opp-microvolt = <931250>;
  		};
 -		opp15 {
+-			opp-hz = /bits/ 64 <1700000000>;
+-			opp-microvolt = <962500>;
 +		opp14 {
- 			opp-hz = /bits/ 64 <1700000000>;
- 			opp-microvolt = <962500>;
- 		};
++			opp-hz = /bits/ 64 <1800000000>;
++			opp-microvolt = <975000>;
++		};
 +		opp15 {
 +			opp-hz = /bits/ 64 <2100000000>;
 +			opp-microvolt = <1050000>;
-+		};
+ 		};
  	};
  
  	cluster1_opp: opp_table1 {
@@ -172,11 +174,11 @@ index adf7d34ff..8c4e12a91 100644
  		};
 +		opp13 {
 +			opp-hz = /bits/ 64 <2100000000>;
-+			opp-microvolt = <1093750>;
++			opp-microvolt = <1100000>;
 +		};
 +		opp14 {
 +			opp-hz = /bits/ 64 <2250000000>;
-+			opp-microvolt = <1118750>;
++			opp-microvolt = <1125000>;
 +		};
 +		opp15 {
 +			opp-hz = /bits/ 64 <2400000000>;
@@ -193,15 +195,15 @@ index adf7d34ff..8c4e12a91 100644
  		compatible = "mediatek,mt6768-dvfsp";
  		reg = <0 0x00110c00 0 0x1400>,
  		      <0 0x00110c00 0 0x1400>;
- 		state = ;
- 		change_flag = ;
+ 		state = <1>;
+ 		change_flag = <0>;
  		little-rise-time = <1000>;
  		little-down-time = <750>;
  		big-rise-time = <1000>;
  		big-down-time = <750>;
 -		L-table = <1700 56 2 1
 +		L-table = <2100 79 1 1
-+			   1700 56 2 1
++			   1800 62 1 1
  			   1625 53 2 1
  			   1500 48 2 1
  			   1450 46 2 1
@@ -250,9 +252,9 @@ index adf7d34ff..8c4e12a91 100644
  		eem-initmon-cci = <0xf>;
 -		eem-initmon-gpu = <0xf>;
 +		eem-initmon-gpu = <0x0>;
- 		eem-clamp-little = ;
- 		eem-clamp-big = ;
- 		eem-clamp-cci = ;
+ 		eem-clamp-little = <0>;
+ 		eem-clamp-big = <0>;
+ 		eem-clamp-cci = <0>;
 @@ -4421,3 +4421,13 @@ defined(CONFIG_MTK_CAM_SECURITY_SUPPORT)
  #ifdef CONFIG_MTK_ENABLE_GENIEZONE
  #include "mediatek/trusty.dtsi"
@@ -268,7 +270,7 @@ index adf7d34ff..8c4e12a91 100644
 +	regulator-max-microvolt = <1250000>;
 +};
 diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
-index 5a81e20f0..9c3f41d2e 100644
+index 5a81e20f0282405ead4c8d9226913e86e4f3d10a..9c3f41d2e8a7014c935b102f684d7e19c3a50814 100644
 --- a/drivers/cpufreq/mediatek-cpufreq.c
 +++ b/drivers/cpufreq/mediatek-cpufreq.c
 @@ -25,10 +25,10 @@
@@ -287,7 +289,7 @@ index 5a81e20f0..9c3f41d2e 100644
  /*
   * The struct mtk_cpu_dvfs_info holds necessary information for doing CPU DVFS
 diff --git a/drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h b/drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h
-index 49018be64..7e21d9a4c 100755
+index 49018be6403334c826cc8b1c335e9fe3106d3809..7e21d9a4c5b8210f39e4d6c7a8192b0e4f5c3a11 100755
 --- a/drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h
 +++ b/drivers/gpu/mediatek/gpufreq/mt6768/mtk_gpufreq_core.h
 @@ -15,84 +15,96 @@
@@ -495,7 +497,7 @@ index 49018be64..7e21d9a4c 100755
  /**************************************************
   * Log Setting
 diff --git a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
-index 85a07ab99..4f21c8810 100644
+index 85a07ab99740ca9208b77511f2464981fcc5a031..4f21c881092a3b47c8e501f6d72a83c94b10e2d5 100644
 --- a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
 +++ b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
 @@ -412,45 +412,45 @@ static unsigned int proTbl_v7[NR_FREQ * NR_MT_CPU_DVFS][ARRAY_COL_SIZE] = {
@@ -504,17 +506,13 @@ index 85a07ab99..4f21c8810 100644
  
  	/* L */
 -	{ 1800, 81, 1, 1 },
--	{ 1625, 69, 2, 1 },
--	{ 1500, 63, 2, 1 },
--	{ 1450, 61, 2, 1 },
--	{ 1375, 57, 2, 1 },
--	{ 1325, 55, 2, 1 },
 +	{ 2100, 88, 1, 1 },
-+	{ 1700, 74, 2, 1 },
-+	{ 1625, 69, 2, 1 },
-+	{ 1500, 63, 2, 1 },
-+	{ 1450, 61, 2, 1 },
-+	{ 1375, 57, 2, 1 },
++	{ 1800, 81, 1, 1 },
+ 	{ 1625, 69, 2, 1 },
+ 	{ 1500, 63, 2, 1 },
+ 	{ 1450, 61, 2, 1 },
+ 	{ 1375, 57, 2, 1 },
+-	{ 1325, 55, 2, 1 },
  	{ 1275, 53, 2, 1 },
  	{ 1175, 48, 2, 1 },
  	{ 1100, 44, 2, 1 },
@@ -531,16 +529,14 @@ index 85a07ab99..4f21c8810 100644
      /* B */
 -	{ 2000, 94, 1, 1 },
 -	{ 1950, 92, 1, 1 },
--	{ 1900, 90, 1, 1 },
--	{ 1850, 88, 1, 1 },
--	{ 1800, 85, 1, 1 },
--	{ 1710, 80, 1, 1 },
 +	{ 2400, 104, 1, 1 },
 +	{ 2250, 99, 1, 1 },
 +	{ 2100, 95, 1, 1 },
 +	{ 2000, 94, 1, 1 },
-+	{ 1900, 90, 1, 1 },
-+	{ 1800, 85, 1, 1 },
+ 	{ 1900, 90, 1, 1 },
+-	{ 1850, 88, 1, 1 },
+ 	{ 1800, 85, 1, 1 },
+-	{ 1710, 80, 1, 1 },
  	{ 1621, 75, 1, 1 },
  	{ 1532, 69, 2, 1 },
  	{ 1443, 64, 2, 1 },
@@ -559,22 +555,22 @@ index 85a07ab99..4f21c8810 100644
  	{ 1277, 81, 2, 1 },
  	{ 1120, 72, 2, 1 },
 diff --git a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
-index 314c97766..9a5e32b11 100644
+index 314c97766fd9464d9818cea0c00bc1e827ee24c9..9a5e32b1184c73e905f2d1a6b48c7e9021f5d3a8 100644
 --- a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
 +++ b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
-@@ -661,13 +661,13 @@
+@@ -661,95 +661,95 @@
  #define CPU_DVFS_VOLT15_VPROC3_PRO_v7	 65000		/* 10uV */
  
  /* G75 */
  /* for DVFS OPP table L */
 -#define CPU_DVFS_FREQ0_LL_G75		1800000		/* KHz */
++#define CPU_DVFS_FREQ0_LL_G75		2100000		/* KHz */
++#define CPU_DVFS_FREQ1_LL_G75		1800000		/* KHz */
 -#define CPU_DVFS_FREQ1_LL_G75		1625000		/* KHz */
 -#define CPU_DVFS_FREQ2_LL_G75		1500000		/* KHz */
 -#define CPU_DVFS_FREQ3_LL_G75		1450000		/* KHz */
 -#define CPU_DVFS_FREQ4_LL_G75		1375000		/* KHz */
 -#define CPU_DVFS_FREQ5_LL_G75		1325000		/* KHz */
-+#define CPU_DVFS_FREQ0_LL_G75		2100000		/* KHz */
-+#define CPU_DVFS_FREQ1_LL_G75		1700000		/* KHz */
 +#define CPU_DVFS_FREQ2_LL_G75		1625000		/* KHz */
 +#define CPU_DVFS_FREQ3_LL_G75		1500000		/* KHz */
 +#define CPU_DVFS_FREQ4_LL_G75		1450000		/* KHz */
@@ -582,27 +578,32 @@ index 314c97766..9a5e32b11 100644
  #define CPU_DVFS_FREQ6_LL_G75		1275000		/* KHz */
  #define CPU_DVFS_FREQ7_LL_G75		1175000		/* KHz */
  #define CPU_DVFS_FREQ8_LL_G75		1100000		/* KHz */
-@@ -679,13 +679,13 @@
+ #define CPU_DVFS_FREQ9_LL_G75		1050000		/* KHz */
+ #define CPU_DVFS_FREQ10_LL_G75		999000		/* KHz */
+ #define CPU_DVFS_FREQ11_LL_G75		950000		/* KHz */
+ #define CPU_DVFS_FREQ12_LL_G75		900000		/* KHz */
+ #define CPU_DVFS_FREQ13_LL_G75		850000		/* KHz */
  #define CPU_DVFS_FREQ14_LL_G75		774000		/* KHz */
  #define CPU_DVFS_FREQ15_LL_G75		500000		/* KHz */
  
  /* for DVFS OPP table B */
 -#define CPU_DVFS_FREQ0_L_G75		2000000		/* KHz */
 -#define CPU_DVFS_FREQ1_L_G75		1950000		/* KHz */
--#define CPU_DVFS_FREQ2_L_G75		1900000		/* KHz */
--#define CPU_DVFS_FREQ3_L_G75		1850000		/* KHz */
--#define CPU_DVFS_FREQ4_L_G75		1800000		/* KHz */
--#define CPU_DVFS_FREQ5_L_G75		1710000		/* KHz */
 +#define CPU_DVFS_FREQ0_L_G75		2400000		/* KHz */
 +#define CPU_DVFS_FREQ1_L_G75		2250000		/* KHz */
 +#define CPU_DVFS_FREQ2_L_G75		2100000		/* KHz */
 +#define CPU_DVFS_FREQ3_L_G75		2000000		/* KHz */
+ #define CPU_DVFS_FREQ2_L_G75		1900000		/* KHz */
+-#define CPU_DVFS_FREQ3_L_G75		1850000		/* KHz */
+-#define CPU_DVFS_FREQ4_L_G75		1800000		/* KHz */
+-#define CPU_DVFS_FREQ5_L_G75		1710000		/* KHz */
 +#define CPU_DVFS_FREQ4_L_G75		1900000		/* KHz */
 +#define CPU_DVFS_FREQ5_L_G75		1800000		/* KHz */
  #define CPU_DVFS_FREQ6_L_G75		1621000		/* KHz */
  #define CPU_DVFS_FREQ7_L_G75		1532000		/* KHz */
  #define CPU_DVFS_FREQ8_L_G75		1443000		/* KHz */
-@@ -694,10 +694,10 @@
+ #define CPU_DVFS_FREQ9_L_G75		1354000		/* KHz */
+ #define CPU_DVFS_FREQ10_L_G75		1295000		/* KHz */
  #define CPU_DVFS_FREQ11_L_G75		1176000		/* KHz */
  #define CPU_DVFS_FREQ12_L_G75		1087000		/* KHz */
  #define CPU_DVFS_FREQ13_L_G75		998000		/* KHz */
@@ -615,7 +616,10 @@ index 314c97766..9a5e32b11 100644
  #define CPU_DVFS_FREQ0_CCI_G75		1277000		/* KHz */
  #define CPU_DVFS_FREQ1_CCI_G75		1120000		/* KHz */
  #define CPU_DVFS_FREQ2_CCI_G75		1049000		/* KHz */
-@@ -708,50 +708,50 @@
+ #define CPU_DVFS_FREQ3_CCI_G75		978000		/* KHz */
+ #define CPU_DVFS_FREQ4_CCI_G75		907000		/* KHz */
+ #define CPU_DVFS_FREQ5_CCI_G75		836000		/* KHz */
+ #define CPU_DVFS_FREQ6_CCI_G75		875000		/* KHz */
  #define CPU_DVFS_FREQ7_CCI_G75		821000		/* KHz */
  #define CPU_DVFS_FREQ8_CCI_G75		768000		/* KHz */
  #define CPU_DVFS_FREQ9_CCI_G75		733000		/* KHz */
@@ -634,7 +638,7 @@ index 314c97766..9a5e32b11 100644
 -#define CPU_DVFS_VOLT4_VPROC1_G75	 85625		/* 10uV */
 -#define CPU_DVFS_VOLT5_VPROC1_G75	 84375		/* 10uV */
 +#define CPU_DVFS_VOLT0_VPROC1_G75	105000		/* 10uV */
-+#define CPU_DVFS_VOLT1_VPROC1_G75	 96250		/* 10uV */
++#define CPU_DVFS_VOLT1_VPROC1_G75	 97500		/* 10uV */
 +#define CPU_DVFS_VOLT2_VPROC1_G75	 93125		/* 10uV */
 +#define CPU_DVFS_VOLT3_VPROC1_G75	 89375		/* 10uV */
 +#define CPU_DVFS_VOLT4_VPROC1_G75	 88125		/* 10uV */
@@ -658,8 +662,8 @@ index 314c97766..9a5e32b11 100644
 -#define CPU_DVFS_VOLT4_VPROC2_G75	103125		/* 10uV */
 -#define CPU_DVFS_VOLT5_VPROC2_G75	100000		/* 10uV */
 +#define CPU_DVFS_VOLT0_VPROC2_G75	115000		/* 10uV */
-+#define CPU_DVFS_VOLT1_VPROC2_G75	111875		/* 10uV */
-+#define CPU_DVFS_VOLT2_VPROC2_G75	109375		/* 10uV */
++#define CPU_DVFS_VOLT1_VPROC2_G75	112500		/* 10uV */
++#define CPU_DVFS_VOLT2_VPROC2_G75	110000		/* 10uV */
 +#define CPU_DVFS_VOLT3_VPROC2_G75	108750		/* 10uV */
 +#define CPU_DVFS_VOLT4_VPROC2_G75	106250		/* 10uV */
 +#define CPU_DVFS_VOLT5_VPROC2_G75	103125		/* 10uV */
@@ -678,16 +682,6 @@ index 314c97766..9a5e32b11 100644
  
  /* for DVFS OPP table CCI */
  #define CPU_DVFS_VOLT0_VPROC3_G75	100625		/* 10uV */
- #define CPU_DVFS_VOLT1_VPROC3_G75	 90000		/* 10uV */
- #define CPU_DVFS_VOLT2_VPROC3_G75	 87500		/* 10uV */
-@@ -768,7 +768,7 @@
- #define CPU_DVFS_VOLT13_VPROC3_G75	 69375		/* 10uV */
- #define CPU_DVFS_VOLT14_VPROC3_G75	 67500		/* 10uV */
- #define CPU_DVFS_VOLT15_VPROC3_G75	 65000		/* 10uV */
- 
- /* DVFS OPP table */
- #define OPP_TBL(cluster, seg, lv, vol)	\
- static struct mt_cpu_freq_info opp_tbl_##cluster##_e##lv##_0[] = {	\
 @@ -1109,8 +1109,8 @@ static struct mt_cpu_freq_method opp_tbl_method_L_G75[] = {
  	FP(2,	1),
  	FP(2,	1),
@@ -700,51 +694,32 @@ index 314c97766..9a5e32b11 100644
  
  static struct mt_cpu_freq_method opp_tbl_method_CCI_G75[] = {
 diff --git a/drivers/misc/mediatek/base/power/include/upower_v2/mtk_unified_power_data_mt6768.h b/drivers/misc/mediatek/base/power/include/upower_v2/mtk_unified_power_data_mt6768.h
-index eaeba5f4c..3d71a904f 100644
+index eaeba5f4cd700b9bf220bb2c12ddcf40eaf9b07b..3d71a904f8b21c5a69e7d341f08b92c4e5a71690 100644
 --- a/drivers/misc/mediatek/base/power/include/upower_v2/mtk_unified_power_data_mt6768.h
 +++ b/drivers/misc/mediatek/base/power/include/upower_v2/mtk_unified_power_data_mt6768.h
-@@ -1486,15 +1486,15 @@ struct upower_tbl upower_tbl_l_G75 = {
- 			.lkg_pwr = {57673, 57673, 57673, 57673, 57673, 57673} },
- 		{.cap = 399, .volt = 84375, .dyn_pwr = 75230,
- 			.lkg_pwr = {59005, 59005, 59005, 59005, 59005, 59005} },
- 		{.cap = 412, .volt = 85625, .dyn_pwr = 80399,
- 			.lkg_pwr = {60337, 60337, 60337, 60337, 60337, 60337} },
- 		{.cap = 431, .volt = 88125, .dyn_pwr = 89808,
- 			.lkg_pwr = {63002, 63002, 63002, 63002, 63002, 63002} },
- 		{.cap = 443, .volt = 89375, .dyn_pwr = 95559,
+@@ -1494,7 +1494,9 @@ struct upower_tbl upower_tbl_l_G75 = {
  			.lkg_pwr = {64334, 64334, 64334, 64334, 64334, 64334} },
  		{.cap = 476, .volt = 93125, .dyn_pwr = 112391,
  			.lkg_pwr = {68826, 68826, 68826, 68826, 68826, 68826} },
 -		{.cap = 516, .volt = 100625, .dyn_pwr = 145356,
--			.lkg_pwr = {78350, 78350, 78350, 78350, 78350, 78350} },
-+		{.cap = 516, .volt = 96250, .dyn_pwr = 145356,
-+			.lkg_pwr = {78350, 78350, 78350, 78350, 78350, 78350} },
++		{.cap = 516, .volt = 97500, .dyn_pwr = 145356,
+ 			.lkg_pwr = {78350, 78350, 78350, 78350, 78350, 78350} },
 +		{.cap = 602, .volt = 105000, .dyn_pwr = 185000,
 +			.lkg_pwr = {88200, 88200, 88200, 88200, 88200, 88200} },
  	},
  	.lkg_idx = DEFAULT_LKG_IDX,
-@@ -1534,15 +1534,15 @@ struct upower_tbl upower_tbl_cluster_l_G75 = {
- 			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
- 		{.cap = 399, .volt = 84375, .dyn_pwr = 0,
- 			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
- 		{.cap = 412, .volt = 85625, .dyn_pwr = 0,
- 			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
- 		{.cap = 431, .volt = 88125, .dyn_pwr = 0,
- 			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
- 		{.cap = 443, .volt = 89375, .dyn_pwr = 0,
+@@ -1542,7 +1544,9 @@ struct upower_tbl upower_tbl_cluster_l_G75 = {
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
  		{.cap = 476, .volt = 93125, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 -		{.cap = 516, .volt = 100625, .dyn_pwr = 0,
-+		{.cap = 516, .volt = 96250, .dyn_pwr = 0,
++		{.cap = 516, .volt = 97500, .dyn_pwr = 0,
 +			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 +		{.cap = 602, .volt = 105000, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
  	},
  	.lkg_idx = DEFAULT_LKG_IDX,
-@@ -1582,15 +1582,15 @@ struct upower_tbl upower_tbl_b_G75 = {
- 		.lkg_pwr = {191620, 191620, 191620, 191620, 191620, 191620} },
- 		{.cap = 905, .volt = 100000, .dyn_pwr = 466190,
+@@ -1584,13 +1588,13 @@ struct upower_tbl upower_tbl_b_G75 = {
  		.lkg_pwr = {201447, 201447, 201447, 201447, 201447, 201447} },
  		{.cap = 941, .volt = 103125, .dyn_pwr = 518413,
  		.lkg_pwr = {213105, 213105, 213105, 213105, 213105, 213105} },
@@ -755,16 +730,16 @@ index eaeba5f4c..3d71a904f 100644
 +		{.cap = 1024, .volt = 108750, .dyn_pwr = 631057,
  		.lkg_pwr = {224762, 224762, 224762, 224762, 224762, 224762} },
 -		{.cap = 1004, .volt = 107500, .dyn_pwr = 603482,
-+		{.cap = 1075, .volt = 109375, .dyn_pwr = 670000,
++		{.cap = 1152, .volt = 112500, .dyn_pwr = 751000,
  		.lkg_pwr = {229425, 229425, 229425, 229425, 229425, 229425} },
 -		{.cap = 1024, .volt = 108750, .dyn_pwr = 631057,
-+		{.cap = 1152, .volt = 111875, .dyn_pwr = 751000,
-+		.lkg_pwr = {234089, 234089, 234089, 234089, 234089, 234089} },
 +		{.cap = 1229, .volt = 115000, .dyn_pwr = 847000,
  		.lkg_pwr = {234089, 234089, 234089, 234089, 234089, 234089} },
  	},
  	.lkg_idx = DEFAULT_LKG_IDX,
-@@ -1634,11 +1634,11 @@ struct upower_tbl upower_tbl_cluster_b_G75 = {
+@@ -1632,13 +1636,13 @@ struct upower_tbl upower_tbl_cluster_b_G75 = {
+ 			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
+ 		{.cap = 941, .volt = 103125, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 -		{.cap = 963, .volt = 105000, .dyn_pwr = 0,
 +		{.cap = 973, .volt = 106250, .dyn_pwr = 0,
@@ -773,11 +748,9 @@ index eaeba5f4c..3d71a904f 100644
 +		{.cap = 1024, .volt = 108750, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 -		{.cap = 1004, .volt = 107500, .dyn_pwr = 0,
-+		{.cap = 1075, .volt = 109375, .dyn_pwr = 0,
++		{.cap = 1152, .volt = 112500, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 -		{.cap = 1024, .volt = 108750, .dyn_pwr = 0,
-+		{.cap = 1152, .volt = 111875, .dyn_pwr = 0,
-+			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
 +		{.cap = 1229, .volt = 115000, .dyn_pwr = 0,
  			.lkg_pwr = {0, 0, 0, 0, 0, 0} },
  	},
