@@ -193,8 +193,8 @@ index adf7d34ff..8c4e12a91 100644
  		compatible = "mediatek,mt6768-dvfsp";
  		reg = <0 0x00110c00 0 0x1400>,
  		      <0 0x00110c00 0 0x1400>;
- 		state = <1>;
- 		change_flag = <0>;
+ 		state = ;
+ 		change_flag = ;
  		little-rise-time = <1000>;
  		little-down-time = <750>;
  		big-rise-time = <1000>;
@@ -250,9 +250,9 @@ index adf7d34ff..8c4e12a91 100644
  		eem-initmon-cci = <0xf>;
 -		eem-initmon-gpu = <0xf>;
 +		eem-initmon-gpu = <0x0>;
- 		eem-clamp-little = <0>;
- 		eem-clamp-big = <0>;
- 		eem-clamp-cci = <0>;
+ 		eem-clamp-little = ;
+ 		eem-clamp-big = ;
+ 		eem-clamp-cci = ;
 @@ -4421,3 +4421,13 @@ defined(CONFIG_MTK_CAM_SECURITY_SUPPORT)
  #ifdef CONFIG_MTK_ENABLE_GENIEZONE
  #include "mediatek/trusty.dtsi"
