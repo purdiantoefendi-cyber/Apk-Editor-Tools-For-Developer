@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
+From: Shas45558 <shas45558@gmail.com>
+Date: Sat, 12 Sep 2026 13:04:58 +0600
+Subject: [PATCH 1/2] cpufreq: mt6768: OC G75 (Big 2202MHz, Little 2000MHz, CCI 1396MHz)
+
+Combined net changes from Shas45558/oc_s_mt6768_kernel:
+- 944463bf6714f66a3fe65badad5fd9c8dfb873ac (mtk_cpufreq_opp_pv_table.h)
+- 528b86fa02fd8101e5ef3aa8a06d188fecaff126 (mtk_cpufreq_opp_table.h)
+
+Rebased for purdiantoefendi-cyber/kernel_bumi branch 24.0-x.
+The accidental revert of mtk_cpufreq_opp_table.h inside 944463bf is omitted.
+
+---
+diff --git a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
+--- a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
++++ b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_pv_table.h
+@@ -412,62 +412,61 @@
+ static unsigned int FY_G75Tbl[NR_FREQ * NR_MT_CPU_DVFS][ARRAY_COL_SIZE] = {
+ 	/* Freq, Vproc, post_div, clk_div */
+ 
+-	/* L */
+-	{ 1800, 81, 1, 1 },
+-	{ 1625, 69, 2, 1 },
+-	{ 1500, 63, 2, 1 },
+-	{ 1450, 61, 2, 1 },
+-	{ 1375, 57, 2, 1 },
+-	{ 1325, 55, 2, 1 },
+-	{ 1275, 53, 2, 1 },
+-	{ 1175, 48, 2, 1 },
+-	{ 1100, 44, 2, 1 },
+-	{ 1050, 42, 2, 1 },
+-	{ 999, 39, 2, 1 },
+-	{ 950, 37, 2, 1 },
+-	{ 900, 35, 2, 1 },
+-	{ 850, 32, 4, 1 },
+-	{ 774, 28, 4, 1 },
+-	{ 500, 24, 4, 1 },
+-
+-
+-
+-    /* B */
+-	{ 2000, 94, 1, 1 },
+-	{ 1950, 92, 1, 1 },
+-	{ 1900, 90, 1, 1 },
+-	{ 1850, 88, 1, 1 },
+-	{ 1800, 85, 1, 1 },
+-	{ 1710, 80, 1, 1 },
+-	{ 1621, 75, 1, 1 },
++	{ 2000, 93, 1, 1 }, /* L */
++	{ 1950, 89, 1, 1 },
++	{ 1900, 85, 1, 1 },
++	{ 1850, 81, 1, 1 },
++	{ 1800, 76, 1, 1 },
++	{ 1700, 68, 2, 1 },
++	{ 1625, 61, 2, 1 },
++	{ 1500, 57, 2, 1 },
++	{ 1375, 52, 2, 1 },
++	{ 1275, 48, 2, 1 },
++	{ 1175, 44, 2, 1 },
++	{ 1075, 40, 2, 1 },
++	{  974, 36, 2, 1 },
++	{  875, 32, 2, 1 },
++	{  774, 28, 4, 1 },
++	{  500, 24, 4, 1 },
++
++
++
++
++	{ 2202, 99, 1, 1 }, /* B */
++	{ 2133, 97, 1, 1 },
++	{ 2066, 94, 1, 1 },
++	{ 2000, 92, 1, 1 },
++	{ 1933, 89, 1, 1 },
++	{ 1866, 87, 1, 1 },
++	{ 1800, 84, 1, 1 },
++	{ 1681, 77, 1, 1 },
+ 	{ 1532, 69, 2, 1 },
+-	{ 1443, 64, 2, 1 },
+-	{ 1354, 59, 2, 1 },
++	{ 1473, 65, 2, 1 },
++	{ 1384, 60, 2, 1 },
+ 	{ 1295, 55, 2, 1 },
+ 	{ 1176, 48, 2, 1 },
+-	{ 1087, 43, 2, 1 },
+-	{ 998, 37, 2, 1 },
+-	{ 909, 32, 2, 1 },
+-	{ 850, 28, 2, 1 },
+-
+-
+-	/* CCI */
+-	{ 1277, 81, 2, 1 },
+-	{ 1120, 64, 2, 1 },
+-	{ 1049, 60, 2, 1 },
+-	{ 1014, 58, 2, 1 },
+-	{ 961, 54, 2, 1 },
+-	{ 909, 51, 2, 1 },
+-	{ 856, 48, 2, 1 },
+-	{ 821, 45, 2, 1 },
+-	{ 768, 42, 2, 1 },
+-	{ 733, 40, 4, 1 },
+-	{ 698, 37, 4, 1 },
+-	{ 663, 35, 4, 1 },
+-	{ 628, 33, 4, 1 },
+-	{ 593, 31, 4, 1 },
+-	{ 558, 28, 4, 1 },
+-	{ 500, 24, 4, 1 },
++	{ 1057, 41, 2, 1 },
++	{  939, 34, 2, 1 },
++	{  850, 28, 2, 1 },
++
++
++
++	{ 1396, 93, 2, 1 }, /* CCI */
++	{ 1343, 88, 2, 1 },
++	{ 1290, 83, 2, 1 },
++	{ 1263, 80, 2, 1 },
++	{ 1187, 72, 2, 1 },
++	{ 1120, 65, 2, 1 },
++	{ 1049, 61, 2, 1 },
++	{  997, 57, 2, 1 },
++	{  944, 54, 2, 1 },
++	{  856, 48, 2, 1 },
++	{  821, 46, 2, 1 },
++	{  751, 41, 2, 1 },
++	{  680, 37, 4, 1 },
++	{  610, 32, 4, 1 },
++	{  558, 28, 4, 1 },
++	{  500, 24, 4, 1 },
+ 
+ 
+ 
+@@ -721,40 +720,40 @@
+ 
+ static unsigned char CCI_G75Tbl[NR_FREQ * NR_CCI_TBL][NR_FREQ] = {
+ 	/* Normal CCI Map */
+-	{ 3, 4, 4, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
+-	{ 3, 4, 4, 5, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 10, 10, 10, 10, 10, 10},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 11, 11, 11, 11, 11},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 12, 12, 12, 12, 12},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 13, 13, 13, 13},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 14, 14, 14},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
+-	{ 3, 4, 4, 5, 5, 6, 7, 8, 9, 11, 11, 13, 14, 15, 15, 15},
++	{ 5, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
++	{ 5, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7},
++	{ 5, 6, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
++	{ 5, 6, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 11, 11, 11, 11, 11, 11},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 12, 12, 12, 12},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 13, 13, 13},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 13, 13, 13},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 14, 14, 14},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 15, 15, 15},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 15, 15, 15},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 15, 15, 15},
++	{ 5, 6, 6, 7, 8, 8, 9, 9, 11, 11, 12, 12, 13, 15, 15, 15},
+ 
+ 	/* Perf CCI Map */
+ 	{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+-	{ 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, 4, 4, 4, 4},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 7, 7, 7, 7},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 8, 8, 8},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 9, 9, 9},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 10, 10},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 11, 11},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 12, 12},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 12, 13},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 12, 13},
+-	{ 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 10, 12, 13},
++	{ 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
++	{ 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
++	{ 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2},
++	{ 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 6, 6, 6, 6, 6, 6},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 8, 8, 8, 8},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 9, 9, 9, 9},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 10, 10, 10},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 11, 11, 11},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 11, 12, 12},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 11, 12, 13},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 11, 12, 13},
++	{ 0, 0, 0, 0, 1, 2, 3, 4, 6, 6, 8, 8, 10, 11, 12, 13},
+ 
+ };
+ unsigned char *xrecord_CCI_Tbl[NUM_CPU_LEVEL] = {
+diff --git a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
+--- a/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
++++ b/drivers/misc/mediatek/base/power/cpufreq_v1/src/mach/mt6768/mtk_cpufreq_opp_table.h
+@@ -662,110 +662,110 @@
+ 
+ /* G75 */
+ /* for DVFS OPP table L */
+-#define CPU_DVFS_FREQ0_LL_G75		1800000		/* KHz */
+-#define CPU_DVFS_FREQ1_LL_G75		1625000		/* KHz */
+-#define CPU_DVFS_FREQ2_LL_G75		1500000		/* KHz */
+-#define CPU_DVFS_FREQ3_LL_G75		1450000		/* KHz */
+-#define CPU_DVFS_FREQ4_LL_G75		1375000		/* KHz */
+-#define CPU_DVFS_FREQ5_LL_G75		1325000		/* KHz */
+-#define CPU_DVFS_FREQ6_LL_G75		1275000		/* KHz */
+-#define CPU_DVFS_FREQ7_LL_G75		1175000		/* KHz */
+-#define CPU_DVFS_FREQ8_LL_G75		1100000		/* KHz */
+-#define CPU_DVFS_FREQ9_LL_G75		1050000		/* KHz */
+-#define CPU_DVFS_FREQ10_LL_G75		999000		/* KHz */
+-#define CPU_DVFS_FREQ11_LL_G75		950000		/* KHz */
+-#define CPU_DVFS_FREQ12_LL_G75		900000		/* KHz */
+-#define CPU_DVFS_FREQ13_LL_G75		850000		/* KHz */
++#define CPU_DVFS_FREQ0_LL_G75		2000000		/* KHz */
++#define CPU_DVFS_FREQ1_LL_G75		1950000		/* KHz */
++#define CPU_DVFS_FREQ2_LL_G75		1900000		/* KHz */
++#define CPU_DVFS_FREQ3_LL_G75		1850000		/* KHz */
++#define CPU_DVFS_FREQ4_LL_G75		1800000		/* KHz */
++#define CPU_DVFS_FREQ5_LL_G75		1700000		/* KHz */
++#define CPU_DVFS_FREQ6_LL_G75		1625000		/* KHz */
++#define CPU_DVFS_FREQ7_LL_G75		1500000		/* KHz */
++#define CPU_DVFS_FREQ8_LL_G75		1375000		/* KHz */
++#define CPU_DVFS_FREQ9_LL_G75		1275000		/* KHz */
++#define CPU_DVFS_FREQ10_LL_G75		1175000		/* KHz */
++#define CPU_DVFS_FREQ11_LL_G75		1075000		/* KHz */
++#define CPU_DVFS_FREQ12_LL_G75		974000		/* KHz */
++#define CPU_DVFS_FREQ13_LL_G75		875000		/* KHz */
+ #define CPU_DVFS_FREQ14_LL_G75		774000		/* KHz */
+ #define CPU_DVFS_FREQ15_LL_G75		500000		/* KHz */
+ 
+ /* for DVFS OPP table B */
+-#define CPU_DVFS_FREQ0_L_G75		2000000		/* KHz */
+-#define CPU_DVFS_FREQ1_L_G75		1950000		/* KHz */
+-#define CPU_DVFS_FREQ2_L_G75		1900000		/* KHz */
+-#define CPU_DVFS_FREQ3_L_G75		1850000		/* KHz */
+-#define CPU_DVFS_FREQ4_L_G75		1800000		/* KHz */
+-#define CPU_DVFS_FREQ5_L_G75		1710000		/* KHz */
+-#define CPU_DVFS_FREQ6_L_G75		1621000		/* KHz */
+-#define CPU_DVFS_FREQ7_L_G75		1532000		/* KHz */
+-#define CPU_DVFS_FREQ8_L_G75		1443000		/* KHz */
+-#define CPU_DVFS_FREQ9_L_G75		1354000		/* KHz */
+-#define CPU_DVFS_FREQ10_L_G75		1295000		/* KHz */
+-#define CPU_DVFS_FREQ11_L_G75		1176000		/* KHz */
+-#define CPU_DVFS_FREQ12_L_G75		1087000		/* KHz */
+-#define CPU_DVFS_FREQ13_L_G75		998000		/* KHz */
+-#define CPU_DVFS_FREQ14_L_G75		909000		/* KHz */
++#define CPU_DVFS_FREQ0_L_G75		2202000		/* KHz */
++#define CPU_DVFS_FREQ1_L_G75		2133000		/* KHz */
++#define CPU_DVFS_FREQ2_L_G75		2066000		/* KHz */
++#define CPU_DVFS_FREQ3_L_G75		2000000		/* KHz */
++#define CPU_DVFS_FREQ4_L_G75		1933000		/* KHz */
++#define CPU_DVFS_FREQ5_L_G75		1866000		/* KHz */
++#define CPU_DVFS_FREQ6_L_G75		1800000		/* KHz */
++#define CPU_DVFS_FREQ7_L_G75		1681000		/* KHz */
++#define CPU_DVFS_FREQ8_L_G75		1532000		/* KHz */
++#define CPU_DVFS_FREQ9_L_G75		1473000		/* KHz */
++#define CPU_DVFS_FREQ10_L_G75		1384000		/* KHz */
++#define CPU_DVFS_FREQ11_L_G75		1295000		/* KHz */
++#define CPU_DVFS_FREQ12_L_G75		1176000		/* KHz */
++#define CPU_DVFS_FREQ13_L_G75		1057000		/* KHz */
++#define CPU_DVFS_FREQ14_L_G75		939000		/* KHz */
+ #define CPU_DVFS_FREQ15_L_G75		850000		/* KHz */
+ 
+ /* for DVFS OPP table CCI */
+-#define CPU_DVFS_FREQ0_CCI_G75		1277000		/* KHz */
+-#define CPU_DVFS_FREQ1_CCI_G75		1120000		/* KHz */
+-#define CPU_DVFS_FREQ2_CCI_G75		1049000		/* KHz */
+-#define CPU_DVFS_FREQ3_CCI_G75		1014000		/* KHz */
+-#define CPU_DVFS_FREQ4_CCI_G75		961000		/* KHz */
+-#define CPU_DVFS_FREQ5_CCI_G75		909000		/* KHz */
+-#define CPU_DVFS_FREQ6_CCI_G75		856000		/* KHz */
+-#define CPU_DVFS_FREQ7_CCI_G75		821000		/* KHz */
+-#define CPU_DVFS_FREQ8_CCI_G75		768000		/* KHz */
+-#define CPU_DVFS_FREQ9_CCI_G75		733000		/* KHz */
+-#define CPU_DVFS_FREQ10_CCI_G75	        698000		/* KHz */
+-#define CPU_DVFS_FREQ11_CCI_G75	        663000		/* KHz */
+-#define CPU_DVFS_FREQ12_CCI_G75	        628000		/* KHz */
+-#define CPU_DVFS_FREQ13_CCI_G75	        593000		/* KHz */
++#define CPU_DVFS_FREQ0_CCI_G75		1396000		/* KHz */
++#define CPU_DVFS_FREQ1_CCI_G75		1343000		/* KHz */
++#define CPU_DVFS_FREQ2_CCI_G75		1290000		/* KHz */
++#define CPU_DVFS_FREQ3_CCI_G75		1263000		/* KHz */
++#define CPU_DVFS_FREQ4_CCI_G75		1187000		/* KHz */
++#define CPU_DVFS_FREQ5_CCI_G75		1120000		/* KHz */
++#define CPU_DVFS_FREQ6_CCI_G75		1049000		/* KHz */
++#define CPU_DVFS_FREQ7_CCI_G75		997000		/* KHz */
++#define CPU_DVFS_FREQ8_CCI_G75		944000		/* KHz */
++#define CPU_DVFS_FREQ9_CCI_G75		856000		/* KHz */
++#define CPU_DVFS_FREQ10_CCI_G75	        821000		/* KHz */
++#define CPU_DVFS_FREQ11_CCI_G75	        751000		/* KHz */
++#define CPU_DVFS_FREQ12_CCI_G75	        680000		/* KHz */
++#define CPU_DVFS_FREQ13_CCI_G75	        610000		/* KHz */
+ #define CPU_DVFS_FREQ14_CCI_G75	        558000		/* KHz */
+ #define CPU_DVFS_FREQ15_CCI_G75	        500000		/* KHz */
+ 
+ /* for DVFS OPP table L */
+-#define CPU_DVFS_VOLT0_VPROC1_G75	100625		/* 10uV */
+-#define CPU_DVFS_VOLT1_VPROC1_G75	 93125		/* 10uV */
+-#define CPU_DVFS_VOLT2_VPROC1_G75	 89375		/* 10uV */
+-#define CPU_DVFS_VOLT3_VPROC1_G75	 88125		/* 10uV */
+-#define CPU_DVFS_VOLT4_VPROC1_G75	 85625		/* 10uV */
+-#define CPU_DVFS_VOLT5_VPROC1_G75	 84375		/* 10uV */
+-#define CPU_DVFS_VOLT6_VPROC1_G75	 83125		/* 10uV */
+-#define CPU_DVFS_VOLT7_VPROC1_G75	 80000		/* 10uV */
+-#define CPU_DVFS_VOLT8_VPROC1_G75	 77500		/* 10uV */
+-#define CPU_DVFS_VOLT9_VPROC1_G75	 76250		/* 10uV */
+-#define CPU_DVFS_VOLT10_VPROC1_G75	 74375		/* 10uV */
+-#define CPU_DVFS_VOLT11_VPROC1_G75	 73125		/* 10uV */
+-#define CPU_DVFS_VOLT12_VPROC1_G75	 71875		/* 10uV */
++#define CPU_DVFS_VOLT0_VPROC1_G75	108125		/* 10uV */
++#define CPU_DVFS_VOLT1_VPROC1_G75	 105625		/* 10uV */
++#define CPU_DVFS_VOLT2_VPROC1_G75	 103125		/* 10uV */
++#define CPU_DVFS_VOLT3_VPROC1_G75	 100625		/* 10uV */
++#define CPU_DVFS_VOLT4_VPROC1_G75	 97500		/* 10uV */
++#define CPU_DVFS_VOLT5_VPROC1_G75	 92500		/* 10uV */
++#define CPU_DVFS_VOLT6_VPROC1_G75	 88125		/* 10uV */
++#define CPU_DVFS_VOLT7_VPROC1_G75	 85625		/* 10uV */
++#define CPU_DVFS_VOLT8_VPROC1_G75	 82500		/* 10uV */
++#define CPU_DVFS_VOLT9_VPROC1_G75	 80000		/* 10uV */
++#define CPU_DVFS_VOLT10_VPROC1_G75	 77500		/* 10uV */
++#define CPU_DVFS_VOLT11_VPROC1_G75	 75000		/* 10uV */
++#define CPU_DVFS_VOLT12_VPROC1_G75	 72500		/* 10uV */
+ #define CPU_DVFS_VOLT13_VPROC1_G75	 70000		/* 10uV */
+ #define CPU_DVFS_VOLT14_VPROC1_G75	 67500		/* 10uV */
+ #define CPU_DVFS_VOLT15_VPROC1_G75	 65000		/* 10uV */
+ 
+ /* for DVFS OPP table B */
+-#define CPU_DVFS_VOLT0_VPROC2_G75	108750		/* 10uV */
+-#define CPU_DVFS_VOLT1_VPROC2_G75	107500		/* 10uV */
+-#define CPU_DVFS_VOLT2_VPROC2_G75	106250		/* 10uV */
+-#define CPU_DVFS_VOLT3_VPROC2_G75	105000		/* 10uV */
+-#define CPU_DVFS_VOLT4_VPROC2_G75	103125		/* 10uV */
+-#define CPU_DVFS_VOLT5_VPROC2_G75	100000		/* 10uV */
+-#define CPU_DVFS_VOLT6_VPROC2_G75	 96875		/* 10uV */
+-#define CPU_DVFS_VOLT7_VPROC2_G75	 93125		/* 10uV */
+-#define CPU_DVFS_VOLT8_VPROC2_G75	 90000		/* 10uV */
+-#define CPU_DVFS_VOLT9_VPROC2_G75	 86875		/* 10uV */
+-#define CPU_DVFS_VOLT10_VPROC2_G75	 84375		/* 10uV */
+-#define CPU_DVFS_VOLT11_VPROC2_G75	 80000		/* 10uV */
+-#define CPU_DVFS_VOLT12_VPROC2_G75	 76875		/* 10uV */
+-#define CPU_DVFS_VOLT13_VPROC2_G75	 73125		/* 10uV */
+-#define CPU_DVFS_VOLT14_VPROC2_G75	 70000		/* 10uV */
++#define CPU_DVFS_VOLT0_VPROC2_G75	111875		/* 10uV */
++#define CPU_DVFS_VOLT1_VPROC2_G75	110625		/* 10uV */
++#define CPU_DVFS_VOLT2_VPROC2_G75	108750		/* 10uV */
++#define CPU_DVFS_VOLT3_VPROC2_G75	107500		/* 10uV */
++#define CPU_DVFS_VOLT4_VPROC2_G75	105625		/* 10uV */
++#define CPU_DVFS_VOLT5_VPROC2_G75	104375		/* 10uV */
++#define CPU_DVFS_VOLT6_VPROC2_G75	 102500		/* 10uV */
++#define CPU_DVFS_VOLT7_VPROC2_G75	 98125		/* 10uV */
++#define CPU_DVFS_VOLT8_VPROC2_G75	 93125		/* 10uV */
++#define CPU_DVFS_VOLT9_VPROC2_G75	 90625		/* 10uV */
++#define CPU_DVFS_VOLT10_VPROC2_G75	 87500		/* 10uV */
++#define CPU_DVFS_VOLT11_VPROC2_G75	 84375		/* 10uV */
++#define CPU_DVFS_VOLT12_VPROC2_G75	 80000		/* 10uV */
++#define CPU_DVFS_VOLT13_VPROC2_G75	 75625		/* 10uV */
++#define CPU_DVFS_VOLT14_VPROC2_G75	 71250		/* 10uV */
+ #define CPU_DVFS_VOLT15_VPROC2_G75	 67500		/* 10uV */
+ 
+ /* for DVFS OPP table CCI */
+-#define CPU_DVFS_VOLT0_VPROC3_G75	100625		/* 10uV */
+-#define CPU_DVFS_VOLT1_VPROC3_G75	 90000		/* 10uV */
+-#define CPU_DVFS_VOLT2_VPROC3_G75	 87500		/* 10uV */
+-#define CPU_DVFS_VOLT3_VPROC3_G75	 86250		/* 10uV */
+-#define CPU_DVFS_VOLT4_VPROC3_G75	 83750		/* 10uV */
+-#define CPU_DVFS_VOLT5_VPROC3_G75	 81875		/* 10uV */
+-#define CPU_DVFS_VOLT6_VPROC3_G75	 80000		/* 10uV */
+-#define CPU_DVFS_VOLT7_VPROC3_G75	 78125		/* 10uV */
+-#define CPU_DVFS_VOLT8_VPROC3_G75	 76250		/* 10uV */
+-#define CPU_DVFS_VOLT9_VPROC3_G75	 75000		/* 10uV */
+-#define CPU_DVFS_VOLT10_VPROC3_G75	 73125		/* 10uV */
+-#define CPU_DVFS_VOLT11_VPROC3_G75	 71875		/* 10uV */
+-#define CPU_DVFS_VOLT12_VPROC3_G75	 70625		/* 10uV */
+-#define CPU_DVFS_VOLT13_VPROC3_G75	 69375		/* 10uV */
++#define CPU_DVFS_VOLT0_VPROC3_G75	108125		/* 10uV */
++#define CPU_DVFS_VOLT1_VPROC3_G75	 105000		/* 10uV */
++#define CPU_DVFS_VOLT2_VPROC3_G75	 101875		/* 10uV */
++#define CPU_DVFS_VOLT3_VPROC3_G75	 100000		/* 10uV */
++#define CPU_DVFS_VOLT4_VPROC3_G75	 95000		/* 10uV */
++#define CPU_DVFS_VOLT5_VPROC3_G75	 90625		/* 10uV */
++#define CPU_DVFS_VOLT6_VPROC3_G75	 88125		/* 10uV */
++#define CPU_DVFS_VOLT7_VPROC3_G75	 85625		/* 10uV */
++#define CPU_DVFS_VOLT8_VPROC3_G75	 83750		/* 10uV */
++#define CPU_DVFS_VOLT9_VPROC3_G75	 80000		/* 10uV */
++#define CPU_DVFS_VOLT10_VPROC3_G75	 78750		/* 10uV */
++#define CPU_DVFS_VOLT11_VPROC3_G75	 75625		/* 10uV */
++#define CPU_DVFS_VOLT12_VPROC3_G75	 73125		/* 10uV */
++#define CPU_DVFS_VOLT13_VPROC3_G75	 70000		/* 10uV */
+ #define CPU_DVFS_VOLT14_VPROC3_G75	 67500		/* 10uV */
+ #define CPU_DVFS_VOLT15_VPROC3_G75	 65000		/* 10uV */
+ 
+-- 
+2.47.0
