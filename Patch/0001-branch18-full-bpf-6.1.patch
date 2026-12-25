@@ -1,0 +1,1008 @@
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index 9a9c2ef7e..7b3965616 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -167,7 +167,8 @@ struct bpf_map {
+ 	u32 btf_vmlinux_value_type_id;
+ 	bool bypass_spec_v1;
+ 	bool frozen; /* write-once; write-protected by freeze_mutex */
+-	/* 22 bytes hole */
++	u64 map_extra; /* any per-map-type extra fields */
++	/* 14 bytes hole */
+ 
+ 	/* The 3rd and 4th cacheline with misc members to avoid false sharing
+ 	 * particularly with refcounting.
+@@ -1256,6 +1257,11 @@ void bpf_map_charge_move(struct bpf_map_memory *dst,
+ void *bpf_map_area_alloc(u64 size, int numa_node);
+ void *bpf_map_area_mmapable_alloc(u64 size, int numa_node);
+ void bpf_map_area_free(void *base);
++#ifdef CONFIG_BPF_SYSCALL
++void bpf_task_storage_free(struct task_struct *task);
++#else
++static inline void bpf_task_storage_free(struct task_struct *task) {}
++#endif
+ bool bpf_map_write_active(const struct bpf_map *map);
+ void bpf_map_init_from_attr(struct bpf_map *map, union bpf_attr *attr);
+ int  generic_map_lookup_batch(struct bpf_map *map,
+@@ -1862,6 +1868,13 @@ extern const struct bpf_func_proto bpf_get_numa_node_id_proto;
+ extern const struct bpf_func_proto bpf_tail_call_proto;
+ extern const struct bpf_func_proto bpf_ktime_get_ns_proto;
+ extern const struct bpf_func_proto bpf_ktime_get_boot_ns_proto;
++extern const struct bpf_func_proto bpf_ktime_get_coarse_ns_proto;
++extern const struct bpf_func_proto bpf_ktime_get_tai_ns_proto;
++extern const struct bpf_func_proto bpf_strncmp_proto;
++extern const struct bpf_func_proto bpf_sys_bpf_proto;
++extern const struct bpf_func_proto bpf_task_storage_get_proto;
++extern const struct bpf_func_proto bpf_task_storage_delete_proto;
++extern const struct bpf_func_proto bpf_get_current_task_btf_proto;
+ extern const struct bpf_func_proto bpf_get_current_pid_tgid_proto;
+ extern const struct bpf_func_proto bpf_get_current_uid_gid_proto;
+ extern const struct bpf_func_proto bpf_get_current_comm_proto;
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+index a8137bb6d..5e634fd40 100644
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -67,6 +67,10 @@ BPF_PROG_TYPE(BPF_PROG_TYPE_SK_REUSEPORT, sk_reuseport,
+ BPF_PROG_TYPE(BPF_PROG_TYPE_SK_LOOKUP, sk_lookup,
+ 	      struct bpf_sk_lookup, struct bpf_sk_lookup_kern)
+ #endif
++#ifdef CONFIG_BPF_SYSCALL
++BPF_PROG_TYPE(BPF_PROG_TYPE_SYSCALL, bpf_syscall,
++	      void *, void *)
++#endif
+ #if defined(CONFIG_BPF_JIT)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_STRUCT_OPS, bpf_struct_ops,
+ 	      void *, void *)
+@@ -124,6 +128,10 @@ BPF_MAP_TYPE(BPF_MAP_TYPE_STACK, stack_map_ops)
+ BPF_MAP_TYPE(BPF_MAP_TYPE_STRUCT_OPS, bpf_struct_ops_map_ops)
+ #endif
+ BPF_MAP_TYPE(BPF_MAP_TYPE_RINGBUF, ringbuf_map_ops)
++#ifdef CONFIG_BPF_SYSCALL
++BPF_MAP_TYPE(BPF_MAP_TYPE_TASK_STORAGE, task_storage_map_ops)
++BPF_MAP_TYPE(BPF_MAP_TYPE_BLOOM_FILTER, bloom_filter_map_ops)
++#endif
+ 
+ BPF_LINK_TYPE(BPF_LINK_TYPE_RAW_TRACEPOINT, raw_tracepoint)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_TRACING, tracing)
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 1810149d5..a5e2a8aa1 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1365,6 +1365,10 @@ struct task_struct {
+ 	atomic_t inherit_types;
+ #endif
+ 
++#ifdef CONFIG_BPF_SYSCALL
++	/* Used by BPF task local storage */
++	struct bpf_local_storage __rcu	*bpf_storage;
++#endif
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+ 	 * they are included in the randomized portion of task_struct.
+diff --git a/include/uapi/linux/bpf.h b/include/uapi/linux/bpf.h
+index 4e73e7c23..f8080dccb 100644
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -167,6 +167,9 @@ enum bpf_map_type {
+ 	BPF_MAP_TYPE_STRUCT_OPS,
+ 	BPF_MAP_TYPE_RINGBUF,
+ 	BPF_MAP_TYPE_INODE_STORAGE,
++	BPF_MAP_TYPE_TASK_STORAGE,
++	BPF_MAP_TYPE_BLOOM_FILTER,
++	BPF_MAP_TYPE_USER_RINGBUF,
+ };
+ 
+ /* Note that tracing related programs such as
+@@ -209,6 +212,7 @@ enum bpf_prog_type {
+ 	BPF_PROG_TYPE_EXT,
+ 	BPF_PROG_TYPE_LSM,
+ 	BPF_PROG_TYPE_SK_LOOKUP,
++	BPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */
+ };
+ 
+ enum bpf_attach_type {
+@@ -263,6 +267,8 @@ enum bpf_link_type {
+ 	BPF_LINK_TYPE_ITER = 4,
+ 	BPF_LINK_TYPE_NETNS = 5,
+ 	BPF_LINK_TYPE_XDP = 6,
++	BPF_LINK_TYPE_PERF_EVENT = 7,
++	BPF_LINK_TYPE_KPROBE_MULTI = 8,
+ 
+ 	MAX_BPF_LINK_TYPE,
+ };
+@@ -512,6 +518,11 @@ union bpf_attr {
+ 						   * struct stored as the
+ 						   * map value
+ 						   */
++		__u64	map_extra;	/* any per-map-type extra fields
++					 *
++					 * BPF_MAP_TYPE_BLOOM_FILTER - the lowest 4 bits
++					 * indicate the number of hash functions (default: 5).
++					 */
+ 	};
+ 
+ 	struct { /* anonymous struct used by BPF_MAP_*_ELEM commands */
+@@ -3916,6 +3927,59 @@ union bpf_attr {
+ 	FN(per_cpu_ptr),		\
+ 	FN(this_cpu_ptr),		\
+ 	FN(redirect_peer),		\
++	FN(task_storage_get),		\
++	FN(task_storage_delete),	\
++	FN(get_current_task_btf),	\
++	FN(bprm_opts_set),		\
++	FN(ktime_get_coarse_ns),	\
++	FN(ima_inode_hash),		\
++	FN(sock_from_file),		\
++	FN(check_mtu),			\
++	FN(for_each_map_elem),		\
++	FN(snprintf),			\
++	FN(sys_bpf),			\
++	FN(btf_find_by_name_kind),	\
++	FN(sys_close),			\
++	FN(timer_init),			\
++	FN(timer_set_callback),		\
++	FN(timer_start),		\
++	FN(timer_cancel),		\
++	FN(get_func_ip),		\
++	FN(get_attach_cookie),		\
++	FN(task_pt_regs),		\
++	FN(get_branch_snapshot),	\
++	FN(trace_vprintk),		\
++	FN(skc_to_unix_sock),		\
++	FN(kallsyms_lookup_name),	\
++	FN(find_vma),			\
++	FN(loop),			\
++	FN(strncmp),			\
++	FN(get_func_arg),		\
++	FN(get_func_ret),		\
++	FN(get_func_arg_cnt),		\
++	FN(get_retval),		\
++	FN(set_retval),		\
++	FN(xdp_get_buff_len),		\
++	FN(xdp_load_bytes),		\
++	FN(xdp_store_bytes),		\
++	FN(copy_from_user_task),	\
++	FN(skb_set_tstamp),		\
++	FN(ima_file_hash),		\
++	FN(kptr_xchg),			\
++	FN(map_lookup_percpu_elem),	\
++	FN(skc_to_mptcp_sock),		\
++	FN(dynptr_from_mem),		\
++	FN(ringbuf_reserve_dynptr),	\
++	FN(ringbuf_submit_dynptr),	\
++	FN(ringbuf_discard_dynptr),	\
++	FN(dynptr_read),		\
++	FN(dynptr_write),		\
++	FN(dynptr_data),		\
++	FN(tcp_raw_gen_syncookie_ipv4),	\
++	FN(tcp_raw_gen_syncookie_ipv6),	\
++	FN(tcp_raw_check_syncookie_ipv4),	\
++	FN(tcp_raw_check_syncookie_ipv6),	\
++	FN(ktime_get_tai_ns),		\
+ 	/* */
+ 
+ /* integer value in 'imm' field of BPF_CALL instruction selects which helper
+diff --git a/kernel/bpf/Makefile b/kernel/bpf/Makefile
+index c1b9f71ee..38cdc0375 100644
+--- a/kernel/bpf/Makefile
++++ b/kernel/bpf/Makefile
+@@ -8,7 +8,7 @@ CFLAGS_core.o += $(call cc-disable-warning, override-init) $(cflags-nogcse-yy)
+ 
+ obj-$(CONFIG_BPF_SYSCALL) += syscall.o verifier.o inode.o helpers.o tnum.o bpf_iter.o map_iter.o task_iter.o prog_iter.o
+ obj-$(CONFIG_BPF_SYSCALL) += hashtab.o arraymap.o percpu_freelist.o bpf_lru_list.o lpm_trie.o map_in_map.o
+-obj-$(CONFIG_BPF_SYSCALL) += local_storage.o queue_stack_maps.o ringbuf.o
++obj-$(CONFIG_BPF_SYSCALL) += local_storage.o queue_stack_maps.o ringbuf.o bloom_filter.o bpf_task_storage.o
+ obj-${CONFIG_BPF_LSM}	  += bpf_inode_storage.o
+ obj-$(CONFIG_BPF_SYSCALL) += disasm.o
+ obj-$(CONFIG_BPF_JIT) += trampoline.o
+diff --git a/kernel/bpf/bloom_filter.c b/kernel/bpf/bloom_filter.c
+new file mode 100644
+index 000000000..1d4c6f49a
+--- /dev/null
++++ b/kernel/bpf/bloom_filter.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2021 Facebook
++ * Backported for Linux 4.19 / 5.10 BPF subsystem (Android 6.1 bpfloader compat)
++ */
++#include <linux/bitmap.h>
++#include <linux/bpf.h>
++#include <linux/btf.h>
++#include <linux/err.h>
++#include <linux/jhash.h>
++#include <linux/log2.h>
++#include <linux/random.h>
++
++#define BLOOM_CREATE_FLAG_MASK (BPF_F_NUMA_NODE | BPF_F_ZERO_SEED | BPF_F_ACCESS_MASK)
++
++struct bpf_bloom_filter {
++	struct bpf_map map;
++	u32 bitset_mask;
++	u32 hash_seed;
++	u32 nr_hash_funcs;
++	/* aligned to 8 bytes */
++	unsigned long bitset[];
++};
++
++static u32 hash(struct bpf_bloom_filter *bloom, void *value,
++		u32 value_size, u32 index)
++{
++	u32 h;
++
++	if (likely(value_size % 4 == 0))
++		h = jhash2(value, value_size / 4, bloom->hash_seed + index);
++	else
++		h = jhash(value, value_size, bloom->hash_seed + index);
++
++	return h & bloom->bitset_mask;
++}
++
++static int bloom_map_peek_elem(struct bpf_map *map, void *value)
++{
++	struct bpf_bloom_filter *bloom =
++		container_of(map, struct bpf_bloom_filter, map);
++	u32 i, h;
++
++	for (i = 0; i < bloom->nr_hash_funcs; i++) {
++		h = hash(bloom, value, map->value_size, i);
++		if (!test_bit(h, bloom->bitset))
++			return -ENOENT;
++	}
++
++	return 0;
++}
++
++static int bloom_map_push_elem(struct bpf_map *map, void *value, u64 flags)
++{
++	struct bpf_bloom_filter *bloom =
++		container_of(map, struct bpf_bloom_filter, map);
++	u32 i, h;
++
++	if (flags != BPF_ANY)
++		return -EINVAL;
++
++	for (i = 0; i < bloom->nr_hash_funcs; i++) {
++		h = hash(bloom, value, map->value_size, i);
++		set_bit(h, bloom->bitset);
++	}
++
++	return 0;
++}
++
++static int bloom_map_pop_elem(struct bpf_map *map, void *value)
++{
++	return -EOPNOTSUPP;
++}
++
++static int bloom_map_delete_elem(struct bpf_map *map, void *value)
++{
++	return -EOPNOTSUPP;
++}
++
++static int bloom_map_get_next_key(struct bpf_map *map, void *key, void *next_key)
++{
++	return -EOPNOTSUPP;
++}
++
++static struct bpf_map *bloom_map_alloc(union bpf_attr *attr)
++{
++	int numa_node = bpf_map_attr_numa_node(attr);
++	struct bpf_map_memory mem = {0};
++	u32 nr_hash_funcs, bitset_bytes;
++	struct bpf_bloom_filter *bloom;
++	u64 nr_bits, cost;
++	int ret;
++
++	if (!bpf_capable())
++		return ERR_PTR(-EPERM);
++
++	/* Default to 5 hash functions if map_extra is 0 */
++	nr_hash_funcs = attr->map_extra & 0xf;
++	if (nr_hash_funcs == 0)
++		nr_hash_funcs = 5;
++
++	nr_bits = (u64)attr->max_entries * nr_hash_funcs;
++	if (nr_bits == 0 || nr_bits > (1ULL << 32))
++		return ERR_PTR(-E2BIG);
++
++	/* Round up to power of two for fast masking */
++	nr_bits = roundup_pow_of_two(nr_bits);
++	bitset_bytes = BITS_TO_LONGS(nr_bits) * sizeof(unsigned long);
++	cost = sizeof(*bloom) + bitset_bytes;
++
++	ret = bpf_map_charge_init(&mem, cost);
++	if (ret < 0)
++		return ERR_PTR(ret);
++
++	bloom = bpf_map_area_alloc(cost, numa_node);
++	if (!bloom) {
++		bpf_map_charge_finish(&mem);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	bpf_map_init_from_attr(&bloom->map, attr);
++	bpf_map_charge_move(&bloom->map.memory, &mem);
++
++	bloom->nr_hash_funcs = nr_hash_funcs;
++	bloom->bitset_mask = nr_bits - 1;
++
++	if (!(attr->map_flags & BPF_F_ZERO_SEED))
++		bloom->hash_seed = get_random_int();
++
++	return &bloom->map;
++}
++
++static void bloom_map_free(struct bpf_map *map)
++{
++	struct bpf_bloom_filter *bloom =
++		container_of(map, struct bpf_bloom_filter, map);
++
++	bpf_map_area_free(bloom);
++}
++
++static void *bloom_map_lookup_elem(struct bpf_map *map, void *key)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static int bloom_map_update_elem(struct bpf_map *map, void *key,
++				 void *value, u64 flags)
++{
++	return -EOPNOTSUPP;
++}
++
++static int bloom_map_alloc_check(union bpf_attr *attr)
++{
++	if (attr->map_flags & ~BLOOM_CREATE_FLAG_MASK ||
++	    !bpf_map_flags_access_ok(attr->map_flags))
++		return -EINVAL;
++
++	if (attr->key_size != 0 || attr->value_size == 0 ||
++	    attr->max_entries == 0)
++		return -EINVAL;
++
++	if (attr->value_size > KMALLOC_MAX_SIZE)
++		return -E2BIG;
++
++	/* Only lowest 4 bits of map_extra are used for nr_hash_funcs */
++	if (attr->map_extra & ~0xfULL)
++		return -EINVAL;
++
++	return 0;
++}
++
++const struct bpf_map_ops bloom_filter_map_ops = {
++	.map_meta_equal = bpf_map_meta_equal,
++	.map_alloc_check = bloom_map_alloc_check,
++	.map_alloc = bloom_map_alloc,
++	.map_free = bloom_map_free,
++	.map_get_next_key = bloom_map_get_next_key,
++	.map_push_elem = bloom_map_push_elem,
++	.map_peek_elem = bloom_map_peek_elem,
++	.map_pop_elem = bloom_map_pop_elem,
++	.map_lookup_elem = bloom_map_lookup_elem,
++	.map_update_elem = bloom_map_update_elem,
++	.map_delete_elem = bloom_map_delete_elem,
++};
+diff --git a/kernel/bpf/bpf_task_storage.c b/kernel/bpf/bpf_task_storage.c
+new file mode 100644
+index 000000000..c65fb1b85
+--- /dev/null
++++ b/kernel/bpf/bpf_task_storage.c
+@@ -0,0 +1,299 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2019 Facebook
++ * Copyright 2020 Google LLC.
++ * Backported for Linux 4.19 / 5.10 BPF local storage subsystem
++ */
++#include <linux/rculist.h>
++#include <linux/list.h>
++#include <linux/hash.h>
++#include <linux/types.h>
++#include <linux/spinlock.h>
++#include <linux/bpf.h>
++#include <linux/bpf_local_storage.h>
++#include <linux/btf_ids.h>
++#include <linux/pid.h>
++#include <linux/preempt.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <uapi/linux/btf.h>
++
++DEFINE_BPF_STORAGE_CACHE(task_cache);
++
++static DEFINE_PER_CPU(int, bpf_task_storage_busy);
++
++static void bpf_task_storage_lock(void)
++{
++	migrate_disable();
++	this_cpu_inc(bpf_task_storage_busy);
++}
++
++static void bpf_task_storage_unlock(void)
++{
++	this_cpu_dec(bpf_task_storage_busy);
++	migrate_enable();
++}
++
++static bool bpf_task_storage_trylock(void)
++{
++	migrate_disable();
++	if (unlikely(this_cpu_inc_return(bpf_task_storage_busy) != 1)) {
++		this_cpu_dec(bpf_task_storage_busy);
++		migrate_enable();
++		return false;
++	}
++	return true;
++}
++
++static struct bpf_local_storage __rcu **task_storage_ptr(void *owner)
++{
++	struct task_struct *task = owner;
++
++	return &task->bpf_storage;
++}
++
++static struct bpf_local_storage_data *
++task_storage_lookup(struct task_struct *task, struct bpf_map *map,
++		    bool cacheit_lockit)
++{
++	struct bpf_local_storage *task_storage;
++	struct bpf_local_storage_map *smap;
++
++	task_storage = rcu_dereference(task->bpf_storage);
++	if (!task_storage)
++		return NULL;
++
++	smap = (struct bpf_local_storage_map *)map;
++	return bpf_local_storage_lookup(task_storage, smap, cacheit_lockit);
++}
++
++void bpf_task_storage_free(struct task_struct *task)
++{
++	struct bpf_local_storage_elem *selem;
++	struct bpf_local_storage *local_storage;
++	bool free_task_storage = false;
++	struct hlist_node *n;
++
++	rcu_read_lock();
++	local_storage = rcu_dereference(task->bpf_storage);
++	if (!local_storage) {
++		rcu_read_unlock();
++		return;
++	}
++
++	raw_spin_lock_bh(&local_storage->lock);
++	hlist_for_each_entry_safe(selem, n, &local_storage->list, snode) {
++		bpf_selem_unlink_map(selem);
++		free_task_storage = bpf_selem_unlink_storage_nolock(
++			local_storage, selem, false);
++	}
++	raw_spin_unlock_bh(&local_storage->lock);
++	rcu_read_unlock();
++
++	if (free_task_storage)
++		kfree_rcu(local_storage, rcu);
++}
++
++static int task_storage_delete(struct task_struct *task, struct bpf_map *map)
++{
++	struct bpf_local_storage_data *sdata;
++
++	sdata = task_storage_lookup(task, map, false);
++	if (!sdata)
++		return -ENOENT;
++
++	bpf_selem_unlink(SELEM(sdata));
++	return 0;
++}
++
++static void *bpf_pid_task_storage_lookup_elem(struct bpf_map *map, void *key)
++{
++	struct bpf_local_storage_data *sdata;
++	struct task_struct *task;
++	struct pid *pid;
++	int fd;
++
++	fd = *(int *)key;
++	pid = find_get_pid(fd);
++	if (!pid)
++		return ERR_PTR(-ENOENT);
++
++	task = get_pid_task(pid, PIDTYPE_PID);
++	put_pid(pid);
++	if (!task)
++		return ERR_PTR(-ENOENT);
++
++	bpf_task_storage_lock();
++	sdata = task_storage_lookup(task, map, true);
++	bpf_task_storage_unlock();
++	put_task_struct(task);
++	return sdata ? sdata->data : NULL;
++}
++
++static int bpf_pid_task_storage_update_elem(struct bpf_map *map, void *key,
++					    void *value, u64 map_flags)
++{
++	struct bpf_local_storage_data *sdata;
++	struct task_struct *task;
++	struct pid *pid;
++	int fd;
++
++	fd = *(int *)key;
++	pid = find_get_pid(fd);
++	if (!pid)
++		return -ENOENT;
++
++	task = get_pid_task(pid, PIDTYPE_PID);
++	put_pid(pid);
++	if (!task)
++		return -ENOENT;
++
++	bpf_task_storage_lock();
++	sdata = bpf_local_storage_update(task,
++					 (struct bpf_local_storage_map *)map,
++					 value, map_flags);
++	bpf_task_storage_unlock();
++	put_task_struct(task);
++	return PTR_ERR_OR_ZERO(sdata);
++}
++
++static int bpf_pid_task_storage_delete_elem(struct bpf_map *map, void *key)
++{
++	struct task_struct *task;
++	struct pid *pid;
++	int fd, err;
++
++	fd = *(int *)key;
++	pid = find_get_pid(fd);
++	if (!pid)
++		return -ENOENT;
++
++	task = get_pid_task(pid, PIDTYPE_PID);
++	put_pid(pid);
++	if (!task)
++		return -ENOENT;
++
++	bpf_task_storage_lock();
++	err = task_storage_delete(task, map);
++	bpf_task_storage_unlock();
++	put_task_struct(task);
++	return err;
++}
++
++BPF_CALL_4(bpf_task_storage_get, struct bpf_map *, map,
++	   struct task_struct *, task, void *, value, u64, flags)
++{
++	struct bpf_local_storage_data *sdata;
++
++	if (flags & ~(BPF_LOCAL_STORAGE_GET_F_CREATE))
++		return (unsigned long)NULL;
++
++	if (!task || !bpf_task_storage_trylock())
++		return (unsigned long)NULL;
++
++	sdata = task_storage_lookup(task, map, true);
++	if (sdata)
++		goto unlock;
++
++	if (flags & BPF_LOCAL_STORAGE_GET_F_CREATE)
++		sdata = bpf_local_storage_update(
++			task, (struct bpf_local_storage_map *)map, value,
++			BPF_NOEXIST);
++
++unlock:
++	bpf_task_storage_unlock();
++	return IS_ERR_OR_NULL(sdata) ? (unsigned long)NULL :
++				     (unsigned long)sdata->data;
++}
++
++BPF_CALL_2(bpf_task_storage_delete, struct bpf_map *, map,
++	   struct task_struct *, task)
++{
++	int ret;
++
++	if (!task)
++		return -EINVAL;
++
++	if (!bpf_task_storage_trylock())
++		return -EBUSY;
++
++	ret = task_storage_delete(task, map);
++	bpf_task_storage_unlock();
++	return ret;
++}
++
++BPF_CALL_0(bpf_get_current_task_btf)
++{
++	return (unsigned long)current;
++}
++
++static int notsupp_get_next_key(struct bpf_map *map, void *key, void *next_key)
++{
++	return -ENOTSUPP;
++}
++
++static struct bpf_map *task_storage_map_alloc(union bpf_attr *attr)
++{
++	struct bpf_local_storage_map *smap;
++
++	smap = bpf_local_storage_map_alloc(attr);
++	if (IS_ERR(smap))
++		return ERR_CAST(smap);
++
++	smap->cache_idx = bpf_local_storage_cache_idx_get(&task_cache);
++	return &smap->map;
++}
++
++static void task_storage_map_free(struct bpf_map *map)
++{
++	struct bpf_local_storage_map *smap;
++
++	smap = (struct bpf_local_storage_map *)map;
++	bpf_local_storage_cache_idx_free(&task_cache, smap->cache_idx);
++	bpf_local_storage_map_free(smap);
++}
++
++static int task_storage_map_btf_id;
++const struct bpf_map_ops task_storage_map_ops = {
++	.map_meta_equal = bpf_map_meta_equal,
++	.map_alloc_check = bpf_local_storage_map_alloc_check,
++	.map_alloc = task_storage_map_alloc,
++	.map_free = task_storage_map_free,
++	.map_get_next_key = notsupp_get_next_key,
++	.map_lookup_elem = bpf_pid_task_storage_lookup_elem,
++	.map_update_elem = bpf_pid_task_storage_update_elem,
++	.map_delete_elem = bpf_pid_task_storage_delete_elem,
++	.map_check_btf = bpf_local_storage_map_check_btf,
++	.map_btf_name = "bpf_local_storage_map",
++	.map_btf_id = &task_storage_map_btf_id,
++	.map_owner_storage_ptr = task_storage_ptr,
++};
++
++BTF_ID_LIST_SINGLE(bpf_task_storage_btf_ids, struct, task_struct)
++
++const struct bpf_func_proto bpf_task_storage_get_proto = {
++	.func		= bpf_task_storage_get,
++	.gpl_only	= false,
++	.ret_type	= RET_PTR_TO_MAP_VALUE_OR_NULL,
++	.arg1_type	= ARG_CONST_MAP_PTR,
++	.arg2_type	= ARG_PTR_TO_BTF_ID,
++	.arg2_btf_id	= &bpf_task_storage_btf_ids[0],
++	.arg3_type	= ARG_PTR_TO_MAP_VALUE_OR_NULL,
++	.arg4_type	= ARG_ANYTHING,
++};
++
++const struct bpf_func_proto bpf_task_storage_delete_proto = {
++	.func		= bpf_task_storage_delete,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++	.arg1_type	= ARG_CONST_MAP_PTR,
++	.arg2_type	= ARG_PTR_TO_BTF_ID,
++	.arg2_btf_id	= &bpf_task_storage_btf_ids[0],
++};
++
++const struct bpf_func_proto bpf_get_current_task_btf_proto = {
++	.func		= bpf_get_current_task_btf,
++	.gpl_only	= true,
++	.ret_type	= RET_PTR_TO_BTF_ID_OR_NULL,
++	.ret_btf_id	= (int *)&bpf_task_storage_btf_ids[0],
++};
+diff --git a/kernel/bpf/core.c b/kernel/bpf/core.c
+index d770d5dc5..32a03ce4a 100644
+--- a/kernel/bpf/core.c
++++ b/kernel/bpf/core.c
+@@ -2298,6 +2298,13 @@ const struct bpf_func_proto bpf_get_smp_processor_id_proto __weak;
+ const struct bpf_func_proto bpf_get_numa_node_id_proto __weak;
+ const struct bpf_func_proto bpf_ktime_get_ns_proto __weak;
+ const struct bpf_func_proto bpf_ktime_get_boot_ns_proto __weak;
++const struct bpf_func_proto bpf_ktime_get_coarse_ns_proto __weak;
++const struct bpf_func_proto bpf_ktime_get_tai_ns_proto __weak;
++const struct bpf_func_proto bpf_strncmp_proto __weak;
++const struct bpf_func_proto bpf_sys_bpf_proto __weak;
++const struct bpf_func_proto bpf_task_storage_get_proto __weak;
++const struct bpf_func_proto bpf_task_storage_delete_proto __weak;
++const struct bpf_func_proto bpf_get_current_task_btf_proto __weak;
+ 
+ const struct bpf_func_proto bpf_get_current_pid_tgid_proto __weak;
+ const struct bpf_func_proto bpf_get_current_uid_gid_proto __weak;
+diff --git a/kernel/bpf/helpers.c b/kernel/bpf/helpers.c
+index 238a51dae..ce1d032b9 100644
+--- a/kernel/bpf/helpers.c
++++ b/kernel/bpf/helpers.c
+@@ -169,6 +169,42 @@ const struct bpf_func_proto bpf_ktime_get_boot_ns_proto = {
+ 	.ret_type	= RET_INTEGER,
+ };
+ 
++BPF_CALL_0(bpf_ktime_get_coarse_ns)
++{
++	return ktime_get_coarse_ns();
++}
++
++const struct bpf_func_proto bpf_ktime_get_coarse_ns_proto = {
++	.func		= bpf_ktime_get_coarse_ns,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++};
++
++BPF_CALL_0(bpf_ktime_get_tai_ns)
++{
++	return ktime_get_clocktai_ns();
++}
++
++const struct bpf_func_proto bpf_ktime_get_tai_ns_proto = {
++	.func		= bpf_ktime_get_tai_ns,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++};
++
++BPF_CALL_3(bpf_strncmp, const char *, s1, u32, s1_sz, const char *, s2)
++{
++	return strncmp(s1, s2, s1_sz);
++}
++
++const struct bpf_func_proto bpf_strncmp_proto = {
++	.func		= bpf_strncmp,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++	.arg1_type	= ARG_PTR_TO_MEM,
++	.arg2_type	= ARG_CONST_SIZE,
++	.arg3_type	= ARG_PTR_TO_MEM,
++};
++
+ BPF_CALL_0(bpf_get_current_pid_tgid)
+ {
+ 	struct task_struct *task = current;
+@@ -704,6 +740,12 @@ bpf_base_func_proto(enum bpf_func_id func_id)
+ 		return &bpf_ktime_get_ns_proto;
+ 	case BPF_FUNC_ktime_get_boot_ns:
+ 		return &bpf_ktime_get_boot_ns_proto;
++	case BPF_FUNC_ktime_get_coarse_ns:
++		return &bpf_ktime_get_coarse_ns_proto;
++	case BPF_FUNC_ktime_get_tai_ns:
++		return &bpf_ktime_get_tai_ns_proto;
++	case BPF_FUNC_strncmp:
++		return &bpf_strncmp_proto;
+ 	case BPF_FUNC_ringbuf_output:
+ 		return &bpf_ringbuf_output_proto;
+ 	case BPF_FUNC_ringbuf_reserve:
+@@ -744,6 +786,12 @@ bpf_base_func_proto(enum bpf_func_id func_id)
+ 		return bpf_get_trace_printk_proto();
+ 	case BPF_FUNC_get_current_task:
+ 		return &bpf_get_current_task_proto;
++	case BPF_FUNC_get_current_task_btf:
++		return &bpf_get_current_task_btf_proto;
++	case BPF_FUNC_task_storage_get:
++		return &bpf_task_storage_get_proto;
++	case BPF_FUNC_task_storage_delete:
++		return &bpf_task_storage_delete_proto;
+ 	case BPF_FUNC_probe_read_user:
+ 		return &bpf_probe_read_user_proto;
+ 	case BPF_FUNC_probe_read_kernel:
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 124a7f414..42caba4e5 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1,3 +1,4 @@
++#include <linux/uaccess.h>
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright (c) 2011-2014 PLUMgrid, http://plumgrid.com
+  */
+@@ -357,6 +358,7 @@ void bpf_map_init_from_attr(struct bpf_map *map, union bpf_attr *attr)
+ 	map->max_entries = attr->max_entries;
+ 	map->map_flags = bpf_map_flags_retain_permanent(attr->map_flags);
+ 	map->numa_node = bpf_map_attr_numa_node(attr);
++	map->map_extra = attr->map_extra;
+ }
+ 
+ static int bpf_charge_memlock(struct user_struct *user, u32 pages)
+@@ -807,7 +809,7 @@ static int map_check_btf(struct bpf_map *map, const struct btf *btf,
+ 	return ret;
+ }
+ 
+-#define BPF_MAP_CREATE_LAST_FIELD btf_vmlinux_value_type_id
++#define BPF_MAP_CREATE_LAST_FIELD map_extra
+ /* called via syscall */
+ static int map_create(union bpf_attr *attr)
+ {
+@@ -2059,6 +2061,7 @@ bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
+ 		if (expected_attach_type == BPF_SK_LOOKUP)
+ 			return 0;
+ 		return -EINVAL;
++	case BPF_PROG_TYPE_SYSCALL:
+ 	case BPF_PROG_TYPE_EXT:
+ 		if (expected_attach_type)
+ 			return -EINVAL;
+@@ -4388,7 +4391,112 @@ static int bpf_prog_bind_map(union bpf_attr *attr)
+ 	return ret;
+ }
+ 
++static int __bpf_syscall_do(int cmd, union bpf_attr __user *uattr, unsigned int size);
++
++static int bpf_prog_test_run_syscall(struct bpf_prog *prog,
++				     const union bpf_attr *kattr,
++				     union bpf_attr __user *uattr)
++{
++	void __user *ctx_in = u64_to_user_ptr(kattr->test.ctx_in);
++	__u32 ctx_size_in = kattr->test.ctx_size_in;
++	void *ctx = NULL;
++	u32 retval;
++	int err = 0;
++
++	if (kattr->test.ctx_size_out || kattr->test.ctx_out ||
++	    kattr->test.data_in || kattr->test.data_out ||
++	    kattr->test.data_size_in || kattr->test.data_size_out ||
++	    kattr->test.repeat)
++		return -EINVAL;
++
++	if (ctx_size_in > PAGE_SIZE)
++		return -E2BIG;
++
++	if (ctx_size_in) {
++		ctx = kzalloc(ctx_size_in, GFP_USER);
++		if (!ctx)
++			return -ENOMEM;
++		if (copy_from_user(ctx, ctx_in, ctx_size_in)) {
++			err = -EFAULT;
++			goto out;
++		}
++	}
++
++	rcu_read_lock_trace();
++	retval = bpf_prog_run_pin_on_cpu(prog, ctx);
++	rcu_read_unlock_trace();
++
++	if (copy_to_user(&uattr->test.retval, &retval, sizeof(retval)))
++		err = -EFAULT;
++	if (ctx_size_in && !err &&
++	    copy_to_user(ctx_in, ctx, ctx_size_in))
++		err = -EFAULT;
++out:
++	kfree(ctx);
++	return err;
++}
++
++BPF_CALL_3(bpf_sys_bpf, int, cmd, union bpf_attr *, attr, unsigned int, attr_size)
++{
++	mm_segment_t old_fs;
++	int ret;
++
++	if (attr_size > PAGE_SIZE)
++		return -E2BIG;
++	old_fs = get_fs();
++	set_fs(KERNEL_DS);
++	ret = __bpf_syscall_do(cmd, (union bpf_attr __user *)attr, attr_size);
++	set_fs(old_fs);
++	return ret;
++}
++
++const struct bpf_func_proto bpf_sys_bpf_proto = {
++	.func		= bpf_sys_bpf,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++	.arg1_type	= ARG_ANYTHING,
++	.arg2_type	= ARG_PTR_TO_MEM,
++	.arg3_type	= ARG_CONST_SIZE,
++};
++
++static const struct bpf_func_proto *
++syscall_prog_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
++{
++	switch (func_id) {
++	case BPF_FUNC_sys_bpf:
++		return &bpf_sys_bpf_proto;
++	default:
++		return bpf_base_func_proto(func_id);
++	}
++}
++
++static bool syscall_prog_is_valid_access(int off, int size,
++					 enum bpf_access_type type,
++					 const struct bpf_prog *prog,
++					 struct bpf_insn_access_aux *info)
++{
++	if (off < 0 || off >= U16_MAX)
++		return false;
++	if (off % size != 0)
++		return false;
++	return true;
++}
++
++const struct bpf_prog_ops bpf_syscall_prog_ops = {
++	.test_run = bpf_prog_test_run_syscall,
++};
++
++const struct bpf_verifier_ops bpf_syscall_verifier_ops = {
++	.get_func_proto = syscall_prog_func_proto,
++	.is_valid_access = syscall_prog_is_valid_access,
++};
++
+ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
++{
++	return __bpf_syscall_do(cmd, uattr, size);
++}
++
++static int __bpf_syscall_do(int cmd, union bpf_attr __user *uattr, unsigned int size)
+ {
+ 	union bpf_attr attr;
+ 	int err;
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index aac056802..b42b9326a 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -5062,6 +5062,16 @@ static int check_map_func_compatibility(struct bpf_verifier_env *env,
+ 		    func_id != BPF_FUNC_inode_storage_delete)
+ 			goto error;
+ 		break;
++	case BPF_MAP_TYPE_TASK_STORAGE:
++		if (func_id != BPF_FUNC_task_storage_get &&
++		    func_id != BPF_FUNC_task_storage_delete)
++			goto error;
++		break;
++	case BPF_MAP_TYPE_BLOOM_FILTER:
++		if (func_id != BPF_FUNC_map_peek_elem &&
++		    func_id != BPF_FUNC_map_push_elem)
++			goto error;
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -5130,8 +5140,13 @@ static int check_map_func_compatibility(struct bpf_verifier_env *env,
+ 			goto error;
+ 		break;
+ 	case BPF_FUNC_map_peek_elem:
+-	case BPF_FUNC_map_pop_elem:
+ 	case BPF_FUNC_map_push_elem:
++		if (map->map_type != BPF_MAP_TYPE_QUEUE &&
++		    map->map_type != BPF_MAP_TYPE_STACK &&
++		    map->map_type != BPF_MAP_TYPE_BLOOM_FILTER)
++			goto error;
++		break;
++	case BPF_FUNC_map_pop_elem:
+ 		if (map->map_type != BPF_MAP_TYPE_QUEUE &&
+ 		    map->map_type != BPF_MAP_TYPE_STACK)
+ 			goto error;
+@@ -5146,6 +5161,11 @@ static int check_map_func_compatibility(struct bpf_verifier_env *env,
+ 		if (map->map_type != BPF_MAP_TYPE_INODE_STORAGE)
+ 			goto error;
+ 		break;
++	case BPF_FUNC_task_storage_get:
++	case BPF_FUNC_task_storage_delete:
++		if (map->map_type != BPF_MAP_TYPE_TASK_STORAGE)
++			goto error;
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/kernel/fork.c b/kernel/fork.c
+index c07b68a3a..16d9b0773 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -48,6 +48,7 @@
+ #include <linux/cpu.h>
+ #include <linux/cgroup.h>
+ #include <linux/security.h>
++#include <linux/bpf.h>
+ #include <linux/hugetlb.h>
+ #include <linux/seccomp.h>
+ #include <linux/swap.h>
+@@ -700,6 +701,7 @@ void __put_task_struct(struct task_struct *tsk)
+ 	cgroup_free(tsk);
+ 	task_numa_free(tsk, true);
+ 	security_task_free(tsk);
++	bpf_task_storage_free(tsk);
+ 	exit_creds(tsk);
+ 	delayacct_tsk_free(tsk);
+ 	put_signal_struct(tsk->signal);
+@@ -1993,6 +1995,9 @@ static __latent_entropy struct task_struct *copy_process(
+ 		goto bad_fork_cleanup_perf;
+ 	/* copy all the process information */
+ 	shm_init_task(p);
++#ifdef CONFIG_BPF_SYSCALL
++	RCU_INIT_POINTER(p->bpf_storage, NULL);
++#endif
+ 	retval = security_task_alloc(p, clone_flags);
+ 	if (retval)
+ 		goto bad_fork_cleanup_audit;
