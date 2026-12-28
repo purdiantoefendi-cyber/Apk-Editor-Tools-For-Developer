@@ -1,0 +1,5775 @@
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index ae9923c..1d5b525 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -332,6 +332,13 @@ struct sched_info {
+ # define SCHED_CAPACITY_SHIFT		SCHED_FIXEDPOINT_SHIFT
+ # define SCHED_CAPACITY_SCALE		(1L << SCHED_CAPACITY_SHIFT)
+ 
++static inline unsigned int scale_from_percent(unsigned int pct)
++{
++	WARN_ON(pct > 100);
++
++	return ((SCHED_FIXEDPOINT_SCALE * pct) / 100);
++}
++
+ struct load_weight {
+ 	unsigned long			weight;
+ 	u32				inv_weight;
+@@ -703,6 +710,9 @@ struct task_struct {
+ 	int				wake_cpu;
+ #endif
+ 	int				on_rq;
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++	int				cpu_prefer;
++#endif
+ 
+ 	int				prio;
+ 	int				static_prio;
+@@ -718,6 +728,9 @@ struct task_struct {
+ 	int				boost;
+ 	u64				boost_period;
+ 	u64				boost_expires;
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++	u64				last_enqueued_ts;
++#endif
+ 
+ #ifdef CONFIG_CGROUP_SCHED
+ 	struct task_group		*sched_task_group;
+@@ -1343,6 +1356,13 @@ struct task_struct {
+ 
+ 	ANDROID_KABI_RESERVE(7);
+ 	ANDROID_KABI_RESERVE(8);
++#ifdef CONFIG_MTK_TASK_TURBO
++	unsigned short turbo:1;
++	unsigned short render:1;
++	unsigned short inherit_cnt:14;
++	short nice_backup;
++	atomic_t inherit_types;
++#endif
+ 
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index 1de249b..32e3bad 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -1,7 +1,10 @@
+ # SPDX-License-Identifier: GPL-2.0
++ccflags-y += -Wno-constant-logical-operand
++
+ ifdef CONFIG_FUNCTION_TRACER
+ CFLAGS_REMOVE_clock.o = $(CC_FLAGS_FTRACE)
+ endif
++ccflags-$(CONFIG_MTK_PERF_COMMON) += -I$(srctree)/drivers/misc/mediatek/include
+ 
+ # These files are disabled because they produce non-interesting flaky coverage
+ # that is not a function of syscall inputs. E.g. involuntary context switches.
+@@ -34,3 +37,4 @@ obj-$(CONFIG_CPU_ISOLATION) += isolation.o
+ obj-$(CONFIG_PSI) += psi.o
+ 
+ obj-y += extension/
++
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index c04a36e..6306b51 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -18,10 +18,16 @@
+ #include "../workqueue_internal.h"
+ #include "../smpboot.h"
+ 
++#ifdef CONFIG_MTK_PERF_COMMON
++#include <mt-plat/perf_common.h>
++#endif
+ #include "pelt.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/sched.h>
++#ifdef CONFIG_MTK_TASK_TURBO
++#include <mt-plat/turbo_common.h>
++#endif
+ #ifdef CONFIG_MTK_QOS_FRAMEWORK
+ #include <mt-plat/mtk_qos_prefetch_common.h>
+ #endif /* CONFIG_MTK_QOS_FRAMEWORK */
+@@ -743,7 +749,7 @@ static void set_load_weight(struct task_struct *p, bool update_load)
+  * requests are serialized using a mutex to reduce the risk of conflicting
+  * updates or API abuses.
+  */
+-static DEFINE_MUTEX(uclamp_mutex);
++DEFINE_MUTEX(uclamp_mutex);
+ 
+ /* Max allowed minimum utilization */
+ unsigned int sysctl_sched_uclamp_util_min = SCHED_CAPACITY_SCALE;
+@@ -751,6 +757,23 @@ unsigned int sysctl_sched_uclamp_util_min = SCHED_CAPACITY_SCALE;
+ /* Max allowed maximum utilization */
+ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
+ 
++/*
++ * By default RT tasks run at the maximum performance point/capacity of the
++ * system. Uclamp enforces this by always setting UCLAMP_MIN of RT tasks to
++ * SCHED_CAPACITY_SCALE.
++ *
++ * This knob allows admins to change the default behavior when uclamp is being
++ * used. In battery powered devices, particularly, running at the maximum
++ * capacity and frequency will increase energy consumption and shorten the
++ * battery life.
++ *
++ * This knob only affects RT tasks that their uclamp_se->user_defined == false.
++ *
++ * This knob will not override the system default sched_util_clamp_min defined
++ * above.
++ */
++unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE;
++
+ /* All clamps are required to be less or equal than these values */
+ static struct uclamp_se uclamp_default[UCLAMP_CNT];
+ 
+@@ -774,30 +797,7 @@ static struct uclamp_se uclamp_default[UCLAMP_CNT];
+  */
+ DEFINE_STATIC_KEY_FALSE(sched_uclamp_used);
+ 
+-/* Integer rounded range for each bucket */
+-#define UCLAMP_BUCKET_DELTA DIV_ROUND_CLOSEST(SCHED_CAPACITY_SCALE, UCLAMP_BUCKETS)
+-
+-#define for_each_clamp_id(clamp_id) \
+-	for ((clamp_id) = 0; (clamp_id) < UCLAMP_CNT; (clamp_id)++)
+-
+-static inline unsigned int uclamp_bucket_id(unsigned int clamp_value)
+-{
+-	return min_t(unsigned int, clamp_value / UCLAMP_BUCKET_DELTA, UCLAMP_BUCKETS - 1);
+-}
+-
+-static inline unsigned int uclamp_bucket_base_value(unsigned int clamp_value)
+-{
+-	return UCLAMP_BUCKET_DELTA * uclamp_bucket_id(clamp_value);
+-}
+-
+-static inline unsigned int uclamp_none(enum uclamp_id clamp_id)
+-{
+-	if (clamp_id == UCLAMP_MIN)
+-		return 0;
+-	return SCHED_CAPACITY_SCALE;
+-}
+-
+-static inline void uclamp_se_set(struct uclamp_se *uc_se,
++inline void uclamp_se_set(struct uclamp_se *uc_se,
+ 				 unsigned int value, bool user_defined)
+ {
+ 	uc_se->value = value;
+@@ -853,6 +853,64 @@ unsigned int uclamp_rq_max_value(struct rq *rq, enum uclamp_id clamp_id,
+ 	return uclamp_idle_value(rq, clamp_id, clamp_value);
+ }
+ 
++static void __uclamp_update_util_min_rt_default(struct task_struct *p)
++{
++	unsigned int default_util_min;
++	struct uclamp_se *uc_se;
++
++	lockdep_assert_held(&p->pi_lock);
++
++	uc_se = &p->uclamp_req[UCLAMP_MIN];
++
++	/* Only sync if user didn't override the default */
++	if (uc_se->user_defined)
++		return;
++
++	default_util_min = sysctl_sched_uclamp_util_min_rt_default;
++	uclamp_se_set(uc_se, default_util_min, false);
++}
++
++static void uclamp_update_util_min_rt_default(struct task_struct *p)
++{
++	struct rq_flags rf;
++	struct rq *rq;
++
++	if (!rt_task(p))
++		return;
++
++	/* Protect updates to p->uclamp_* */
++	rq = task_rq_lock(p, &rf);
++	__uclamp_update_util_min_rt_default(p);
++	task_rq_unlock(rq, p, &rf);
++}
++
++static void uclamp_sync_util_min_rt_default(void)
++{
++	struct task_struct *g, *p;
++
++	/*
++	 * copy_process()			sysctl_uclamp
++	 *					  uclamp_min_rt = X;
++	 *   write_lock(&tasklist_lock)		  read_lock(&tasklist_lock)
++	 *   // link thread			  smp_mb__after_spinlock()
++	 *   write_unlock(&tasklist_lock)	  read_unlock(&tasklist_lock);
++	 *   sched_post_fork()			  for_each_process_thread()
++	 *     __uclamp_sync_rt()		    __uclamp_sync_rt()
++	 *
++	 * Ensures that either sched_post_fork() will observe the new
++	 * uclamp_min_rt or for_each_process_thread() will observe the new
++	 * task.
++	 */
++	read_lock(&tasklist_lock);
++	smp_mb__after_spinlock();
++	read_unlock(&tasklist_lock);
++
++	rcu_read_lock();
++	for_each_process_thread(g, p)
++		uclamp_update_util_min_rt_default(p);
++	rcu_read_unlock();
++}
++
+ static inline struct uclamp_se
+ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
+ {
+@@ -880,6 +938,19 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
+ 	return uc_req;
+ }
+ 
++static inline struct uclamp_se
++uclamp_group_restrict(struct task_struct *p, enum uclamp_id clamp_id)
++{
++	struct uclamp_se uc_req;
++#ifdef CONFIG_SCHED_TUNE
++	uc_req = uclamp_st_restrict(p, clamp_id);
++#else
++	uc_req = uclamp_tg_restrict(p, clamp_id);
++#endif
++	return uc_req;
++}
++
++
+ /*
+  * The effective clamp bucket index of a task depends on, by increasing
+  * priority:
+@@ -891,7 +962,7 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
+ static inline struct uclamp_se
+ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
+ {
+-	struct uclamp_se uc_req = uclamp_tg_restrict(p, clamp_id);
++	struct uclamp_se uc_req = uclamp_group_restrict(p, clamp_id);
+ 	struct uclamp_se uc_max = uclamp_default[clamp_id];
+ 
+ 	/* System default restrictions always apply */
+@@ -1106,7 +1177,7 @@ uclamp_update_active(struct task_struct *p)
+ }
+ 
+ #ifdef CONFIG_UCLAMP_TASK_GROUP
+-static inline void
++void
+ uclamp_update_active_tasks(struct cgroup_subsys_state *css)
+ {
+ 	struct css_task_iter it;
+@@ -1117,7 +1188,9 @@ uclamp_update_active_tasks(struct cgroup_subsys_state *css)
+ 		uclamp_update_active(p);
+ 	css_task_iter_end(&it);
+ }
++#endif
+ 
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ static void cpu_util_update_eff(struct cgroup_subsys_state *css);
+ static void uclamp_update_root_tg(void)
+ {
+@@ -1132,7 +1205,7 @@ static void uclamp_update_root_tg(void)
+ 	cpu_util_update_eff(&root_task_group.css);
+ 	rcu_read_unlock();
+ }
+-#else
++#elif !defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ static void uclamp_update_root_tg(void) { }
+ #endif
+ 
+@@ -1140,12 +1213,13 @@ int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+ 				void *buffer, size_t *lenp, loff_t *ppos)
+ {
+ 	bool update_root_tg = false;
+-	int old_min, old_max;
++	int old_min, old_max, old_min_rt;
+ 	int result;
+ 
+ 	mutex_lock(&uclamp_mutex);
+ 	old_min = sysctl_sched_uclamp_util_min;
+ 	old_max = sysctl_sched_uclamp_util_max;
++	old_min_rt = sysctl_sched_uclamp_util_min_rt_default;
+ 
+ 	result = proc_dointvec(table, write, buffer, lenp, ppos);
+ 	if (result)
+@@ -1154,7 +1228,9 @@ int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+ 		goto done;
+ 
+ 	if (sysctl_sched_uclamp_util_min > sysctl_sched_uclamp_util_max ||
+-	    sysctl_sched_uclamp_util_max > SCHED_CAPACITY_SCALE) {
++	    sysctl_sched_uclamp_util_max > SCHED_CAPACITY_SCALE	||
++	    sysctl_sched_uclamp_util_min_rt_default > SCHED_CAPACITY_SCALE) {
++
+ 		result = -EINVAL;
+ 		goto undo;
+ 	}
+@@ -1172,7 +1248,16 @@ int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+ 
+ 	if (update_root_tg) {
+ 		static_branch_enable(&sched_uclamp_used);
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_SCHED_TUNE)
++		uclamp_update_root_st();
++#else
+ 		uclamp_update_root_tg();
++#endif
++	}
++
++	if (old_min_rt != sysctl_sched_uclamp_util_min_rt_default) {
++		static_branch_enable(&sched_uclamp_used);
++		uclamp_sync_util_min_rt_default();
+ 	}
+ 
+ 	/*
+@@ -1186,6 +1271,7 @@ int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,
+ undo:
+ 	sysctl_sched_uclamp_util_min = old_min;
+ 	sysctl_sched_uclamp_util_max = old_max;
++	sysctl_sched_uclamp_util_min_rt_default = old_min_rt;
+ done:
+ 	mutex_unlock(&uclamp_mutex);
+ 
+@@ -1231,21 +1317,20 @@ static void __setscheduler_uclamp(struct task_struct *p,
+ 	 */
+ 	for_each_clamp_id(clamp_id) {
+ 		struct uclamp_se *uc_se = &p->uclamp_req[clamp_id];
+-		unsigned int clamp_value = uclamp_none(clamp_id);
+ 
+ 		/* Keep using defined clamps across class changes */
+ 		if (uc_se->user_defined)
+ 			continue;
+ 
+-		/* By default, RT tasks always get 100% boost */
+-		if (sched_feat(SUGOV_RT_MAX_FREQ) &&
+-			       unlikely(rt_task(p) &&
+-			       clamp_id == UCLAMP_MIN)) {
+-
+-			clamp_value = uclamp_none(UCLAMP_MAX);
+-		}
++		/*
++		 * RT by default have a 100% boost value that could be modified
++		 * at runtime.
++		 */
++		if (unlikely(rt_task(p) && clamp_id == UCLAMP_MIN))
++			__uclamp_update_util_min_rt_default(p);
++		else
++			uclamp_se_set(uc_se, uclamp_none(clamp_id), false);
+ 
+-		uclamp_se_set(uc_se, clamp_value, false);
+ 	}
+ 
+ 	if (likely(!(attr->sched_flags & SCHED_FLAG_UTIL_CLAMP)))
+@@ -1266,6 +1351,10 @@ static void uclamp_fork(struct task_struct *p)
+ {
+ 	enum uclamp_id clamp_id;
+ 
++	/*
++	 * We don't need to hold task_rq_lock() when updating p->uclamp_* here
++	 * as the task is still at its early fork stages.
++	 */
+ 	for_each_clamp_id(clamp_id)
+ 		p->uclamp[clamp_id].active = false;
+ 
+@@ -1278,12 +1367,55 @@ static void uclamp_fork(struct task_struct *p)
+ 	}
+ }
+ 
++static void uclamp_post_fork(struct task_struct *p)
++{
++	uclamp_update_util_min_rt_default(p);
++}
++
++int set_task_util_min(pid_t pid, unsigned int util_min)
++{
++	struct task_struct *p;
++	int ret = -EINVAL;
++
++	struct sched_attr attr = {
++		.sched_flags =  SCHED_FLAG_KEEP_PARAMS |
++				SCHED_FLAG_UTIL_CLAMP_MIN |
++				SCHED_FLAG_RESET_ON_FORK,
++		.sched_util_min = util_min,
++	};
++
++	if (pid < 0)
++		return ret;
++
++	rcu_read_lock();
++	p = find_task_by_vpid(pid);
++
++	if (likely(p))
++		get_task_struct(p);
++
++	rcu_read_unlock();
++
++	if (likely(p)) {
++		ret = sched_setattr_nocheck(p, &attr);
++		put_task_struct(p);
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL(set_task_util_min);
++
+ #ifdef CONFIG_SMP
++#ifdef CONFIG_SCHED_TUNE
++long schedtune_task_margin(struct task_struct *task);
++#endif
+ unsigned int uclamp_task(struct task_struct *p)
+ {
+ 	unsigned long util;
+ 
+ 	util = task_util_est(p);
++#ifdef CONFIG_SCHED_TUNE
++	util += schedtune_task_margin(p);
++#endif
+ 	util = max(util, uclamp_eff_value(p, UCLAMP_MIN));
+ 	util = min(util, uclamp_eff_value(p, UCLAMP_MAX));
+ 
+@@ -1292,12 +1424,18 @@ unsigned int uclamp_task(struct task_struct *p)
+ 
+ bool uclamp_boosted(struct task_struct *p)
+ {
+-	return uclamp_eff_value(p, UCLAMP_MIN) > 0;
++	bool st_boosted = false;
++#ifdef CONFIG_SCHED_TUNE
++	st_boosted = schedtune_task_boost(p) > 0;
++#endif
++	return uclamp_eff_value(p, UCLAMP_MIN) > 0 || st_boosted;
+ }
+ 
+ bool uclamp_latency_sensitive(struct task_struct *p)
+ {
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++#if defined(CONFIG_SCHED_TUNE)
++	return schedtune_prefer_idle(p) != 0;
++#elif defined(CONFIG_UCLAMP_TASK_GROUP)
+ 	struct cgroup_subsys_state *css = task_css(p, cpu_cgrp_id);
+ 	struct task_group *tg;
+ 
+@@ -1346,7 +1484,9 @@ static void __init init_uclamp(void)
+ 	uclamp_se_set(&uc_max, uclamp_none(UCLAMP_MAX), false);
+ 	for_each_clamp_id(clamp_id) {
+ 		uclamp_default[clamp_id] = uc_max;
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_SCHED_TUNE)
++		init_root_st_uclamp(clamp_id);
++#elif defined(CONFIG_UCLAMP_TASK_GROUP)
+ 		root_task_group.uclamp_req[clamp_id] = uc_max;
+ 		root_task_group.uclamp[clamp_id] = uc_max;
+ #endif
+@@ -1364,6 +1504,7 @@ static inline int uclamp_validate(struct task_struct *p,
+ static void __setscheduler_uclamp(struct task_struct *p,
+ 				  const struct sched_attr *attr) { }
+ static inline void uclamp_fork(struct task_struct *p) { }
++static inline void uclamp_post_fork(struct task_struct *p) { }
+ 
+ long schedtune_task_margin(struct task_struct *task);
+ 
+@@ -1414,6 +1555,11 @@ static inline void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	uclamp_rq_inc(rq, p);
+ 	p->sched_class->enqueue_task(rq, p, flags);
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++	/* update last_enqueued_ts for big task rotation */
++	p->last_enqueued_ts = ktime_get_ns();
++#endif
+ }
+ 
+ static inline void dequeue_task(struct rq *rq, struct task_struct *p, int flags)
+@@ -1635,8 +1781,13 @@ struct migration_arg {
+  * So we race with normal scheduler movements, but that's OK, as long
+  * as the task is no longer on this CPU.
+  */
++#ifndef CONFIG_MTK_SCHED_EXTENSION
+ static struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
+ 				 struct task_struct *p, int dest_cpu)
++#else
++struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
++				 struct task_struct *p, int dest_cpu)
++#endif
+ {
+ 	/* Affinity changed (again). */
+ 	if (!is_cpu_allowed(p, dest_cpu))
+@@ -1748,7 +1899,9 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 	int ret = 0;
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_t allowed_mask;
++#endif
+ 	rq = task_rq_lock(p, &rf);
+ 	update_rq_clock(rq);
+ 
+@@ -1776,7 +1929,34 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	/*
++	 *if there no active cpu excluding isolation ,
++	 *then should out except kernel thread
++	 */
++	cpumask_andnot(&allowed_mask, new_mask, cpu_isolated_mask);
++	cpumask_and(&allowed_mask, &allowed_mask, cpu_valid_mask);
++	/*
++	 *for kernel thread ,use no isolated cpu first,if all cpu isolated,
++	 *ignore isolated
++	 *for other thread,use no isolated cpu & new_mask & valid_mask,
++	 *else use valid & no isolated cpu
++	 */
++	dest_cpu = cpumask_any(&allowed_mask);
++	if (dest_cpu >= nr_cpu_ids) {
++		/* If p is a kthread, ignore isolated mask. */
++		if (p->flags & PF_KTHREAD)
++			cpumask_and(&allowed_mask, cpu_valid_mask, new_mask);
++		else
++			cpumask_andnot(&allowed_mask,
++					cpu_valid_mask, cpu_isolated_mask);
++		dest_cpu = cpumask_any(&allowed_mask);
++		if (dest_cpu >= nr_cpu_ids) {
++			ret = -EINVAL;
++			goto out;
++		}
++	}
++#endif
+ 	do_set_cpus_allowed(p, new_mask);
+ 
+ 	if (p->flags & PF_KTHREAD) {
+@@ -1790,8 +1970,16 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
+ 	}
+ 
+ 	/* Can the task run on the task's current CPU? If so, we're done */
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	if (cpumask_test_cpu(task_cpu(p), new_mask)
++		&& !cpu_isolated(task_cpu(p)))
++#else
+ 	if (cpumask_test_cpu(task_cpu(p), new_mask))
++#endif
+ 		goto out;
++#ifndef CONFIG_MTK_SCHED_EXTENSION
++	dest_cpu = cpumask_any_and(cpu_valid_mask, new_mask);
++#endif
+ 
+ 	if (task_running(rq, p) || p->state == TASK_WAKING) {
+ 		struct migration_arg arg = { p, dest_cpu };
+@@ -1804,7 +1992,10 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
+ 		 * OK, since we're going to drop the lock immediately
+ 		 * afterwards anyway.
+ 		 */
+-		rq = move_queued_task(rq, &rf, p, dest_cpu);
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		if (cpu_online(dest_cpu))
++#endif
++			rq = move_queued_task(rq, &rf, p, dest_cpu);
+ 	}
+ out:
+ 	task_rq_unlock(rq, p, &rf);
+@@ -1870,7 +2061,7 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
+ 	__set_task_cpu(p, new_cpu);
+ }
+ 
+-#ifdef CONFIG_NUMA_BALANCING
++#if defined(CONFIG_NUMA_BALANCING) || defined(CONFIG_MTK_SCHED_BIG_TASK_MIGRATE)
+ static void __migrate_swap_task(struct task_struct *p, int cpu)
+ {
+ 	if (task_on_rq_queued(p)) {
+@@ -1987,7 +2178,7 @@ int migrate_swap(struct task_struct *cur, struct task_struct *p,
+ out:
+ 	return ret;
+ }
+-#endif /* CONFIG_NUMA_BALANCING */
++#endif /* CONFIG_NUMA_BALANCING || CONFIG_MTK_SCHED_BIG_TASK_MIGRATE */
+ 
+ /*
+  * wait_task_inactive - wait for a thread to unschedule.
+@@ -2144,13 +2335,21 @@ EXPORT_SYMBOL_GPL(kick_process);
+  * select_task_rq() below may allow selection of !active CPUs in order
+  * to satisfy the above rules.
+  */
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++static int select_fallback_rq(int cpu, struct task_struct *p, bool allow_iso)
++#else
+ static int select_fallback_rq(int cpu, struct task_struct *p)
++#endif
+ {
+ 	int nid = cpu_to_node(cpu);
+ 	const struct cpumask *nodemask = NULL;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	int isolated_candidate = -1;
++	enum { cpuset, possible, fail, bug} state = cpuset;
++#else
+ 	enum { cpuset, possible, fail } state = cpuset;
++#endif
+ 	int dest_cpu;
+-
+ 	/*
+ 	 * If the node that the CPU is on has been offlined, cpu_to_node()
+ 	 * will return -1. There is no CPU on the node, and we should
+@@ -2163,6 +2362,8 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
+ 		for_each_cpu(dest_cpu, nodemask) {
+ 			if (!cpu_active(dest_cpu))
+ 				continue;
++			if (cpu_isolated(dest_cpu))
++				continue;
+ 			if (cpumask_test_cpu(dest_cpu, &p->cpus_allowed))
+ 				return dest_cpu;
+ 		}
+@@ -2173,7 +2374,17 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
+ 		for_each_cpu(dest_cpu, &p->cpus_allowed) {
+ 			if (!is_cpu_allowed(p, dest_cpu))
+ 				continue;
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			if (cpu_isolated(dest_cpu)) {
++				if (allow_iso)
++					isolated_candidate = dest_cpu;
++				continue;
++			}
++			goto out;
++		}
++		if (isolated_candidate != -1) {
++			dest_cpu = isolated_candidate;
++#endif
+ 			goto out;
+ 		}
+ 
+@@ -2192,6 +2403,12 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
+ 			break;
+ 
+ 		case fail:
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			allow_iso = true;
++			state = bug;
++			break;
++		case bug:
++#endif
+ 			BUG();
+ 			break;
+ 		}
+@@ -2220,6 +2437,12 @@ static inline
+ int select_task_rq(struct task_struct *p, int cpu, int sd_flags, int wake_flags,
+ 		   int sibling_count_hint)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	bool allow_isolated = (p->flags & PF_KTHREAD);
++	bool select_fallback = false;
++	cpumask_t cpu_unisolated_mask;
++#endif
++
+ 	lockdep_assert_held(&p->pi_lock);
+ 
+ 	if (p->nr_cpus_allowed > 1)
+@@ -2238,9 +2461,26 @@ int select_task_rq(struct task_struct *p, int cpu, int sd_flags, int wake_flags,
+ 	 * [ this allows ->select_task() to simply return task_cpu(p) and
+ 	 *   not worry about this generic constraint ]
+ 	 */
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_andnot(&cpu_unisolated_mask, cpu_possible_mask,
++		cpu_isolated_mask);
++
++	/*
++	 * If kernel thread select a isolated CPU but it has other allowed CPU,
++	 * go to select_fallback_rq to choose allowed and un-isolated CPU.
++	 */
++	if (allow_isolated && cpu_isolated(cpu) &&
++		cpumask_intersects(tsk_cpus_allowed(p), &cpu_unisolated_mask)) {
++		select_fallback = true;
++	}
++	if (unlikely(!is_cpu_allowed(p, cpu)) ||
++		(cpu_isolated(cpu) && !allow_isolated) ||
++		select_fallback)
++		cpu = select_fallback_rq(task_cpu(p), p, allow_isolated);
++#else
+ 	if (unlikely(!is_cpu_allowed(p, cpu)))
+ 		cpu = select_fallback_rq(task_cpu(p), p);
+-
++#endif
+ 	return cpu;
+ }
+ 
+@@ -2469,7 +2709,11 @@ void scheduler_ipi(void)
+ 	/*
+ 	 * Check if someone kicked us for doing the nohz idle load balance.
+ 	 */
+-	if (unlikely(got_nohz_idle_kick())) {
++	if (unlikely(got_nohz_idle_kick())
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		&& !cpu_isolated(smp_processor_id())
++#endif
++		) {
+ 		this_rq()->idle_balance = 1;
+ 		raise_softirq_irqoff(SCHED_SOFTIRQ);
+ 	}
+@@ -2830,7 +3074,7 @@ EXPORT_SYMBOL(wake_up_process);
+ 
+ int wake_up_state(struct task_struct *p, unsigned int state)
+ {
+-	return try_to_wake_up(p, state, 0, 1);
++        return try_to_wake_up(p, state, 0, 1);
+ }
+ 
+ #ifdef CONFIG_SCHED_BORE
+@@ -2911,7 +3155,7 @@ static void update_child_burst_topological(
+ 		dec = child;
+ 		while ((dcnt = count_child_tasks(dec)) == 1)
+ 			dec = list_first_entry(&dec->children, struct task_struct, sibling);
+-		
++
+ 		if (!dcnt || !depth) {
+ 			if (!task_is_inheritable(dec)) continue;
+ 			cnt++;
+@@ -2980,7 +3224,8 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 	p->se.sum_exec_runtime		= 0;
+ 	p->se.prev_sum_exec_runtime	= 0;
+ 	p->se.nr_migrations		= 0;
+-	p->se.vruntime			= 0;
++	p->se.vruntime                  = 0;
++        p->last_sleep_ts	        = 0;
+ #ifdef CONFIG_SCHED_BORE
+ 	sched_fork_bore(p);
+ #endif // CONFIG_SCHED_BORE
+@@ -3131,6 +3376,7 @@ static inline void init_schedstats(void) {}
+ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ {
+ 	unsigned long flags;
++	bool reset;
+ 
+ 	__sched_fork(clone_flags, p);
+ 	/*
+@@ -3144,13 +3390,23 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 	 * Make sure we do not leak PI boosting priority to the child.
+ 	 */
+ 	p->prio = current->normal_prio;
+-
++#ifdef CONFIG_MTK_TASK_TURBO
++	if (unlikely(is_turbo_task(current))) {
++		if (task_has_dl_policy(p) || task_has_rt_policy(p))
++			p->static_prio = NICE_TO_PRIO(current->nice_backup);
++		else {
++			p->static_prio = NICE_TO_PRIO(current->nice_backup);
++			p->prio = p->normal_prio = p->static_prio;
++			set_load_weight(p, false);
++		}
++	}
++#endif
+ 	uclamp_fork(p);
+-
+ 	/*
+ 	 * Revert to default priority/policy on fork if requested.
+ 	 */
+-	if (unlikely(p->sched_reset_on_fork)) {
++	reset = p->sched_reset_on_fork;
++	if (unlikely(reset)) {
+ 		if (task_has_dl_policy(p) || task_has_rt_policy(p)) {
+ 			p->policy = SCHED_NORMAL;
+ 			p->static_prio = NICE_TO_PRIO(0);
+@@ -3172,8 +3428,13 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 		return -EAGAIN;
+ 	else if (rt_prio(p->prio))
+ 		p->sched_class = &rt_sched_class;
+-	else
++	else {
+ 		p->sched_class = &fair_sched_class;
++#ifdef CONFIG_MTK_TASK_TURBO
++		/* prio and backup should be aligned */
++		p->nice_backup = PRIO_TO_NICE(p->prio);
++#endif
++	}
+ 
+ 	init_entity_runnable_average(&p->se);
+ 
+@@ -3212,13 +3473,13 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 
+ void sched_post_fork(struct task_struct *p)
+ {
++	uclamp_post_fork(p);
+ #ifdef CONFIG_SCHED_BORE
+ 	sched_post_fork_bore(p);
+ #endif // CONFIG_SCHED_BORE
+ }
+ 
+-
+-u64 to_ratio(u64 period, u64 runtime)
++unsigned long to_ratio(u64 period, u64 runtime)
+ {
+ 	if (runtime == RUNTIME_INF)
+ 		return BW_UNIT;
+@@ -3265,6 +3526,9 @@ void wake_up_new_task(struct task_struct *p)
+ 	update_rq_clock(rq);
+ 	post_init_entity_util_avg(&p->se);
+ 
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++	p->last_enqueued_ts = ktime_get_ns();
++#endif
+ 	activate_task(rq, p, ENQUEUE_NOCLOCK);
+ 	p->on_rq = TASK_ON_RQ_QUEUED;
+ 	trace_sched_wakeup_new(p);
+@@ -3804,7 +4068,11 @@ void sched_exec(void)
+ 	if (dest_cpu == smp_processor_id())
+ 		goto unlock;
+ 
+-	if (likely(cpu_active(dest_cpu))) {
++	if (likely(cpu_active(dest_cpu))
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		&& likely(!cpu_isolated(dest_cpu))
++#endif
++		) {
+ 		struct migration_arg arg = { p, dest_cpu };
+ 
+ 		raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+@@ -3908,12 +4176,21 @@ void scheduler_tick(void)
+ 	rq_unlock(rq, &rf);
+ 
+ 	perf_event_task_tick();
+-
++#ifdef CONFIG_MTK_CORE_CTL
++	sched_max_util_task_tracking();
++#endif
++#ifdef CONFIG_MTK_PERF_COMMON
++	perf_common(ktime_get_ns());
++#endif
+ #ifdef CONFIG_SMP
+ 	rq->idle_balance = idle_cpu(cpu);
+ 	trigger_load_balance(rq);
+ #endif
+ 
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++	if (curr->sched_class == &fair_sched_class)
++		check_for_migration(curr);
++#endif
+ #ifdef CONFIG_MTK_QOS_FRAMEWORK
+ 	qos_prefetch_tick(cpu);
+ #endif /* CONFIG_MTK_QOS_FRAMEWORK */
+@@ -4646,6 +4923,36 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 
++#ifdef CONFIG_MTK_TASK_TURBO
++	rq = __task_rq_lock(p, &rf);
++	update_rq_clock(rq);
++
++	/* if rt boost, recover prio with backup */
++	if (unlikely(is_turbo_task(p))) {
++		if (!dl_prio(p->prio) && !rt_prio(p->prio)) {
++			int backup = p->nice_backup;
++
++			if (backup >= MIN_NICE && backup <= MAX_NICE) {
++				queued = task_on_rq_queued(p);
++				running = task_current(rq, p);
++				if (queued)
++					dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
++				if (running)
++					put_prev_task(rq, p);
++
++				p->static_prio = NICE_TO_PRIO(backup);
++				p->prio = p->normal_prio = __normal_prio(p);
++				set_load_weight(p, false);
++
++				if (queued)
++					enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
++				if (running)
++					set_curr_task(rq, p);
++			}
++		}
++	}
++	__task_rq_unlock(rq, &rf);
++#endif
+ 	/* XXX used to be waiter->prio, not waiter->task->prio */
+ 	prio = __rt_effective_prio(pi_task, p->normal_prio);
+ 
+@@ -4762,6 +5069,10 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
+ }
+ #endif
+ 
++#ifdef CONFIG_MTK_TASK_TURBO
++#define task_turbo_nice(nice) (nice == 0xbeef || nice == 0xbeee)
++#endif
++
+ void set_user_nice(struct task_struct *p, long nice)
+ {
+ 	bool queued, running;
+@@ -4769,8 +5080,13 @@ void set_user_nice(struct task_struct *p, long nice)
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 
++#ifdef CONFIG_MTK_TASK_TURBO
++	if ((nice < MIN_NICE || nice > MAX_NICE) && !task_turbo_nice(nice))
++		return;
++#else
+ 	if (task_nice(p) == nice || nice < MIN_NICE || nice > MAX_NICE)
+ 		return;
++#endif
+ 	/*
+ 	 * We have to be careful, if called from sys_setpriority(),
+ 	 * the task might be in the middle of scheduling on another CPU.
+@@ -4778,6 +5094,25 @@ void set_user_nice(struct task_struct *p, long nice)
+ 	rq = task_rq_lock(p, &rf);
+ 	update_rq_clock(rq);
+ 
++#ifdef CONFIG_MTK_TASK_TURBO
++	/* for general use, backup it */
++	if (!task_turbo_nice(nice))
++		p->nice_backup = nice;
++
++	if (is_turbo_task(p)) {
++		nice = rlimit_to_nice(task_rlimit(p, RLIMIT_NICE));
++		if (unlikely(nice > MAX_NICE)) {
++			printk_deferred("[name:task-turbo&]pid=%d RLIMIT_NICE=%ld is not set\n",
++				p->pid, nice);
++			nice = p->nice_backup;
++		}
++	}
++	else
++		nice = p->nice_backup;
++
++	trace_sched_set_user_nice(p, nice, is_turbo_task(p));
++#endif
++
+ 	/*
+ 	 * The RT priorities are set via sched_setscheduler(), but we still
+ 	 * allow the 'normal' nice value to be set - but as expected
+@@ -4998,8 +5333,15 @@ static void __setscheduler(struct rq *rq, struct task_struct *p,
+ 		p->sched_class = &dl_sched_class;
+ 	else if (rt_prio(p->prio))
+ 		p->sched_class = &rt_sched_class;
++#ifdef CONFIG_MTK_TASK_TURBO
++	else {
++		p->sched_class = &fair_sched_class;
++		p->nice_backup = PRIO_TO_NICE(p->prio);
++	}
++#else
+ 	else
+ 		p->sched_class = &fair_sched_class;
++#endif
+ }
+ 
+ /*
+@@ -5669,6 +6011,11 @@ SYSCALL_DEFINE4(sched_getattr, pid_t, pid, struct sched_attr __user *, uattr,
+ 		kattr.sched_nice = task_nice(p);
+ 
+ #ifdef CONFIG_UCLAMP_TASK
++	/*
++	 * This could race with another potential updater, but this is fine
++	 * because it'll correctly read the old or the new value. We don't need
++	 * to guarantee who wins the race as long as it doesn't return garbage.
++	 */
+ 	kattr.sched_util_min = p->uclamp_req[UCLAMP_MIN].value;
+ 	kattr.sched_util_max = p->uclamp_req[UCLAMP_MAX].value;
+ #endif
+@@ -5687,6 +6034,10 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
+ 	cpumask_var_t cpus_allowed, new_mask;
+ 	struct task_struct *p;
+ 	int retval;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	int dest_cpu;
++	cpumask_t allowed_mask;
++#endif
+ 
+ 	rcu_read_lock();
+ 
+@@ -5748,6 +6099,14 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
+ 	}
+ #endif
+ again:
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_andnot(&allowed_mask, new_mask, cpu_isolated_mask);
++	dest_cpu = cpumask_any_and(cpu_active_mask, &allowed_mask);
++	if (dest_cpu >= nr_cpu_ids) {
++		retval = -EINVAL;
++		goto out;
++	}
++#endif
+ 	retval = __set_cpus_allowed_ptr(p, new_mask, true);
+ 
+ 	if (!retval) {
+@@ -5762,6 +6121,9 @@ again:
+ 			goto again;
+ 		}
+ 	}
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++out:
++#endif
+ out_free_new_mask:
+ 	free_cpumask_var(new_mask);
+ out_free_cpus_allowed:
+@@ -5826,6 +6188,9 @@ long sched_getaffinity(pid_t pid, struct cpumask *mask)
+ 
+ 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+ 	cpumask_and(mask, &p->cpus_allowed, cpu_active_mask);
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_andnot(mask, mask, cpu_isolated_mask);
++#endif
+ 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
+ 
+ out_unlock:
+@@ -6526,13 +6891,24 @@ static struct task_struct fake_task = {
+  * there's no concurrency possible, we hold the required locks anyway
+  * because of lock validation efforts.
+  */
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf,
++		bool migrate_pinned_tasks)
++#else
+ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
++#endif
+ {
+ 	struct rq *rq = dead_rq;
+ 	struct task_struct *next, *stop = rq->stop;
+ 	struct rq_flags orf = *rf;
+ 	int dest_cpu;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	LIST_HEAD(tasks);
++	unsigned int num_pinned_kthreads = 1; /* this thread */
++	cpumask_t avail_cpus;
+ 
++	cpumask_andnot(&avail_cpus, cpu_online_mask, cpu_isolated_mask);
++#endif
+ 	/*
+ 	 * Fudge the rq selection such that the below task selection loop
+ 	 * doesn't get stuck on the currently eligible stop task.
+@@ -6565,7 +6941,14 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
+ 		next = pick_next_task(rq, &fake_task, rf);
+ 		BUG_ON(!next);
+ 		put_prev_task(rq, next);
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		if (!migrate_pinned_tasks && next->flags & PF_KTHREAD &&
++			!cpumask_intersects(&avail_cpus, &next->cpus_allowed)) {
++			iso_detach_one_task(next, rq, &tasks);
++			num_pinned_kthreads += 1;
++			continue;
++		}
++#endif
+ 		/*
+ 		 * Rules for changing task_struct::cpus_allowed are holding
+ 		 * both pi_lock and rq->lock, such that holding either
+@@ -6583,14 +6966,24 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
+ 		 * Since we're inside stop-machine, _nothing_ should have
+ 		 * changed the task, WARN if weird stuff happened, because in
+ 		 * that case the above rq->lock drop is a fail too.
++		 * However, during cpu isolation the load balancer might have
++		 * interferred since we don't stop all CPUs. Ignore warning for
++		 * this case.
+ 		 */
+ 		if (WARN_ON(task_rq(next) != rq || !task_on_rq_queued(next))) {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			WARN_ON(migrate_pinned_tasks);
++#endif
+ 			raw_spin_unlock(&next->pi_lock);
+ 			continue;
+ 		}
+ 
+ 		/* Find suitable destination for @next, with force if needed. */
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		dest_cpu = select_fallback_rq(dead_rq->cpu, next, false);
++#else
+ 		dest_cpu = select_fallback_rq(dead_rq->cpu, next);
++#endif
+ 		rq = __migrate_task(rq, rf, next, dest_cpu);
+ 		if (rq != dead_rq) {
+ 			rq_unlock(rq, rf);
+@@ -6602,6 +6995,10 @@ static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
+ 	}
+ 
+ 	rq->stop = stop;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	if (num_pinned_kthreads > 1)
++		iso_attach_tasks(&tasks, rq);
++#endif
+ }
+ #endif /* CONFIG_HOTPLUG_CPU */
+ 
+@@ -6787,7 +7184,11 @@ int sched_cpu_dying(unsigned int cpu)
+ 		BUG_ON(!cpumask_test_cpu(cpu, rq->rd->span));
+ 		set_rq_offline(rq);
+ 	}
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	migrate_tasks(rq, &rf, true);
++#else
+ 	migrate_tasks(rq, &rf);
++#endif
+ 	BUG_ON(rq->nr_running != 1);
+ 	rq_unlock_irqrestore(rq, &rf);
+ 
+@@ -6862,6 +7263,15 @@ static struct kmem_cache *task_group_cache __read_mostly;
+ DECLARE_PER_CPU(cpumask_var_t, load_balance_mask);
+ DECLARE_PER_CPU(cpumask_var_t, select_idle_mask);
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++void iso_cpumask_init(void);
++void iso_calc_load_migrate(struct rq *rq)
++{
++	calc_load_migrate(rq);
++}
++
++#endif
++
+ void __init sched_init(void)
+ {
+ 	int i, j;
+@@ -6879,10 +7289,12 @@ void __init sched_init(void)
+ #endif
+ #ifdef CONFIG_RT_GROUP_SCHED
+ 	alloc_size += 2 * nr_cpu_ids * sizeof(void **);
++#endif
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	iso_cpumask_init();
+ #endif
+ 	if (alloc_size) {
+ 		ptr = (unsigned long)kzalloc(alloc_size, GFP_NOWAIT);
+-
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 		root_task_group.se = (struct sched_entity **)ptr;
+ 		ptr += nr_cpu_ids * sizeof(void **);
+@@ -7033,6 +7445,10 @@ void __init sched_init(void)
+ 	init_uclamp();
+ 
+ 	scheduler_running = 1;
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++	task_rotate_work_init();
++#endif
+ }
+ 
+ #ifdef CONFIG_DEBUG_ATOMIC_SLEEP
+@@ -7408,7 +7824,7 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
+ 	if (parent)
+ 		sched_online_group(tg, parent);
+ 
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ 	/* Propagate the effective uclamp value for the new group */
+ 	mutex_lock(&uclamp_mutex);
+ 	rcu_read_lock();
+@@ -7494,7 +7910,8 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
+ 		sched_move_task(task);
+ }
+ 
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ static void cpu_util_update_eff(struct cgroup_subsys_state *css)
+ {
+ 	struct cgroup_subsys_state *top_css = css;
+@@ -8037,7 +8454,7 @@ static struct cftype cpu_legacy_files[] = {
+ 		.write_u64 = cpu_rt_period_write_uint,
+ 	},
+ #endif
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ 	{
+ 		.name = "uclamp.min",
+ 		.flags = CFTYPE_NOT_ON_ROOT,
+@@ -8224,7 +8641,7 @@ static struct cftype cpu_files[] = {
+ 		.write = cpu_max_write,
+ 	},
+ #endif
+-#ifdef CONFIG_UCLAMP_TASK_GROUP
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && !defined(CONFIG_SCHED_TUNE)
+ 	{
+ 		.name = "uclamp.min",
+ 		.flags = CFTYPE_NOT_ON_ROOT,
+diff --git a/kernel/sched/cpufreq_schedutil.c b/kernel/sched/cpufreq_schedutil.c
+index 05de5a5..2aaffca 100644
+--- a/kernel/sched/cpufreq_schedutil.c
++++ b/kernel/sched/cpufreq_schedutil.c
+@@ -11,6 +11,8 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <trace/events/sched.h>
++
+ #include "sched.h"
+ 
+ #include <linux/sched/cpufreq.h>
+@@ -21,6 +23,9 @@
+ #include <linux/fb.h>
+ #include "cpufreq_schedutil.h"
+ 
++void (*cpufreq_notifier_fp)(int cluster_id, unsigned long freq);
++EXPORT_SYMBOL(cpufreq_notifier_fp);
++
+ struct sugov_tunables {
+ 	struct gov_attr_set	attr_set;
+ 	unsigned int		up_rate_limit_us;
+@@ -287,7 +292,11 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
+ 	unsigned int freq = arch_scale_freq_invariant() ?
+ 				policy->cpuinfo.max_freq : policy->cur;
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	freq = map_util_freq_with_margin(util, freq, max);
++#else
+ 	freq = map_util_freq(util, freq, max);
++#endif
+ 
+ #ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+ 	freq = clamp_val(freq, policy->min, policy->max);
+@@ -499,6 +508,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
+ 	if (sg_cpu->iowait_boost) {
+ 		sg_cpu->iowait_boost =
+ 			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
++
+ 		return;
+ 	}
+ 
+@@ -582,6 +592,12 @@ static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu, struct sugov_p
+ 		WRITE_ONCE(sg_policy->limits_changed, true);
+ }
+ 
++static inline void __cpufreq_notifier_fp(int cid, unsigned int next_f)
++{
++	if (cpufreq_notifier_fp)
++		cpufreq_notifier_fp(cid, next_f);
++}
++
+ static void sugov_update_single(struct update_util_data *hook, u64 time,
+ 				unsigned int flags)
+ {
+@@ -595,13 +611,17 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
+ 	unsigned int next_f;
+ 	bool busy;
+ 
++	raw_spin_lock(&sg_policy->update_lock);
++
+ 	sugov_iowait_boost(sg_cpu, time, flags);
+ 	sg_cpu->last_update = time;
+ 
+ 	ignore_dl_rate_limit(sg_cpu, sg_policy);
+ 
+-	if (!sugov_should_update_freq(sg_policy, time))
++	if (!sugov_should_update_freq(sg_policy, time)) {
++		raw_spin_unlock(&sg_policy->update_lock);
+ 		return;
++	}
+ 
+ 	/* Limits may have changed, don't skip frequency update */
+ 	busy = !sg_policy->need_freq_update && sugov_cpu_is_busy(sg_cpu);
+@@ -609,6 +629,9 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
+ 	util = sugov_get_util(sg_cpu);
+ 	max = sg_cpu->max;
+ 	util = sugov_iowait_apply(sg_cpu, time, util, max);
++#ifdef CONFIG_UCLAMP_TASK
++	trace_schedutil_uclamp_util(policy->cpu, util);
++#endif
+ 	next_f = get_next_freq(sg_policy, util, max);
+ 	/*
+ 	 * Do not reduce the frequency if the CPU has not been idle
+@@ -625,8 +648,10 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
+ 	if (sugov_update_next_freq(sg_policy, time, next_f)) {
+ 		mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
+ 		policy->cur = next_f;
++		trace_sched_util(cid, next_f, time);
+ 	}
+ #else
++
+ 	/*
+ 	 * This code runs under rq->lock for the target CPU, so it won't run
+ 	 * concurrently on two different CPUs for the same target and it is not
+@@ -635,13 +660,14 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
+ 	if (sg_policy->policy->fast_switch_enabled) {
+ 		sugov_fast_switch(sg_policy, time, next_f);
+ 	} else {
+-		raw_spin_lock(&sg_policy->update_lock);
+ 		sugov_deferred_update(sg_policy, time, next_f);
+-		raw_spin_unlock(&sg_policy->update_lock);
+ 	}
+ #endif
+-}
+ 
++	__cpufreq_notifier_fp(cid, next_f);
++	raw_spin_unlock(&sg_policy->update_lock);
++
++}
+ 
+ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
+ {
+@@ -662,6 +688,10 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
+ 		j_max = j_sg_cpu->max;
+ 		j_util = sugov_iowait_apply(j_sg_cpu, time, j_util, j_max);
+ 
++#ifdef CONFIG_UCLAMP_TASK
++		trace_schedutil_uclamp_util(j, j_util);
++#endif
++
+ 		if (j_util * max > j_max * util) {
+ 			util = j_util;
+ 			max = j_max;
+@@ -702,12 +732,15 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
+ 		if (sugov_update_next_freq(sg_policy, time, next_f)) {
+ 			next_f = mt_cpufreq_find_close_freq(cid, next_f);
+ 			mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
++			__cpufreq_notifier_fp(cid, next_f);
++			trace_sched_util(cid, next_f, time);
+ 		}
+ #else
+ 		if (sg_policy->policy->fast_switch_enabled)
+ 			sugov_fast_switch(sg_policy, time, next_f);
+ 		else
+ 			sugov_deferred_update(sg_policy, time, next_f);
++		__cpufreq_notifier_fp(cid, next_f);
+ #endif
+ 	}
+ 
+@@ -849,6 +882,90 @@ static struct kobj_type sugov_tunables_ktype = {
+ 
+ struct cpufreq_governor schedutil_gov;
+ 
++int schedutil_set_down_rate_limit_us(int cpu, unsigned int rate_limit_us)
++{
++	struct cpufreq_policy *policy;
++	struct sugov_policy *sg_policy;
++	struct sugov_tunables *tunables;
++	struct gov_attr_set *attr_set;
++
++	policy = cpufreq_cpu_get(cpu);
++	if (!policy)
++		return -EINVAL;
++
++	if (policy->governor != &schedutil_gov) {
++		cpufreq_cpu_put(policy);
++		return -ENOENT;
++	}
++
++	mutex_lock(&global_tunables_lock);
++	sg_policy = policy->governor_data;
++	if (!sg_policy) {
++		mutex_unlock(&global_tunables_lock);
++		cpufreq_cpu_put(policy);
++		return -EINVAL;
++	}
++
++	tunables = sg_policy->tunables;
++	tunables->down_rate_limit_us = rate_limit_us;
++	attr_set = &tunables->attr_set;
++
++	mutex_lock(&attr_set->update_lock);
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->down_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
++		update_min_rate_limit_ns(sg_policy);
++	}
++	mutex_unlock(&attr_set->update_lock);
++	mutex_unlock(&global_tunables_lock);
++
++	if (policy)
++		cpufreq_cpu_put(policy);
++	return 0;
++}
++EXPORT_SYMBOL(schedutil_set_down_rate_limit_us);
++
++int schedutil_set_up_rate_limit_us(int cpu, unsigned int rate_limit_us)
++{
++	struct cpufreq_policy *policy;
++	struct sugov_policy *sg_policy;
++	struct sugov_tunables *tunables;
++	struct gov_attr_set *attr_set;
++
++	policy = cpufreq_cpu_get(cpu);
++	if (!policy)
++		return -EINVAL;
++
++	if (policy->governor != &schedutil_gov) {
++		cpufreq_cpu_put(policy);
++		return -ENOENT;
++	}
++
++	mutex_lock(&global_tunables_lock);
++	sg_policy = policy->governor_data;
++	if (!sg_policy) {
++		mutex_unlock(&global_tunables_lock);
++		cpufreq_cpu_put(policy);
++		return -EINVAL;
++	}
++
++	tunables = sg_policy->tunables;
++	tunables->up_rate_limit_us = rate_limit_us;
++	attr_set = &tunables->attr_set;
++
++	mutex_lock(&attr_set->update_lock);
++	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
++		sg_policy->up_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
++		update_min_rate_limit_ns(sg_policy);
++	}
++	mutex_unlock(&attr_set->update_lock);
++	mutex_unlock(&global_tunables_lock);
++
++	if (policy)
++		cpufreq_cpu_put(policy);
++	return 0;
++}
++EXPORT_SYMBOL(schedutil_set_up_rate_limit_us);
++
+ static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
+ {
+ 	struct sugov_policy *sg_policy;
+@@ -1005,6 +1118,7 @@ static int sugov_init(struct cpufreq_policy *policy)
+ 	if (ret)
+ 		goto fail;
+ 
++
+ out:
+ 	mutex_unlock(&global_tunables_lock);
+ 	return 0;
+@@ -1124,6 +1238,7 @@ static void sugov_limits(struct cpufreq_policy *policy)
+ 	smp_wmb();
+ 
+ 	WRITE_ONCE(sg_policy->limits_changed, true);
++
+ }
+ 
+ struct cpufreq_governor schedutil_gov = {
+diff --git a/kernel/sched/extension/Kconfig b/kernel/sched/extension/Kconfig
+index de2fee7..0bef6fe 100644
+--- a/kernel/sched/extension/Kconfig
++++ b/kernel/sched/extension/Kconfig
+@@ -9,6 +9,16 @@ config MTK_SCHED_EXTENSION
+ 	     this config.
+ 	  Say Y to enable MTK scheduler extension. If unsure, say N.
+ 
++config MTK_IDLE_BALANCE_ENHANCEMENT
++	bool "mtk load balance enhancement"
++	depends on MTK_SCHED_EXTENSION && SMP && ENERGY_MODEL && CPU_FREQ_GOV_SCHEDUTIL
++	help
++	  Mediatek aggressive idle balance, include
++	  1. for runnable tasks with idle prefer attributes
++	  2. for runnable and running tasks with min_cap(dynamic floor)
++	  3. migrate runnable task directly and
++		use stop machine to migrate running task
++
+ config MTK_SCHED_INTEROP
+ 	bool "mtk scheduling interopation enhancement"
+ 	depends on MTK_SCHED_EXTENSION
+@@ -27,4 +37,35 @@ config MTK_SCHED_LB_ENHANCEMENT
+ 	   intra-cluster load balance,
+ 	   and so on.
+ 
++config MTK_SCHED_TRACERS
++	bool "mtk scheduling trace, output mtk schedule trace into FTRACE"
++	depends on MTK_SCHED_EXTENSION
++	help
++	  Mediatek scheduling trace, output mtk schedule trace into FTRACE,
++	  Mediatek enhancements to vanilla linux kernel. Export scheduling
++	  trace in sched_switch events.
++	  Say Y to enable mtk scheduling trace.If unsure, say N
++
++config MTK_SCHED_CPU_PREFER
++	bool "mtk scheduling boost enhancement"
++	depends on MTK_SCHED_EXTENSION && ENERGY_MODEL && CPU_FREQ_GOV_SCHEDUTIL
++	help
++	   task level to prefer to put the task
++	   on big core or little core.
++	   If the preferred type CPU has IDLE CPU,
++	   put on the task on the idle CPU.
++	   If there are no IDLE CPU on preferred type CPU,
++	   the task placement will follow original policy.
++
++config MTK_SCHED_BIG_TASK_MIGRATE
++	bool "mtk scheduling big task migrate"
++	depends on MTK_SCHED_EXTENSION && SMP
++	help
++	   Migrate misfit task more efficient in scheduler tick.
++	   1. Big task migration: migrate misfit task in scheduler tick
++	      To reduce boosted task push to big core latency.
++	      Migrate current task to big core if it is misfit.
++	   2. Big task rotation: swap two misfit task between big cores and
++	      little core, equally distributed runtime for each misfit task.
+ endmenu
++
+diff --git a/kernel/sched/extension/Makefile b/kernel/sched/extension/Makefile
+index 04612de..7a44f22 100644
+--- a/kernel/sched/extension/Makefile
++++ b/kernel/sched/extension/Makefile
+@@ -1,4 +1,9 @@
+ subdir-ccflags-y += -I$(srctree)/kernel/sched
+ subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/
+ 
+-obj-$(CONFIG_MTK_SCHED_EXTENSION) += eas_plus.o debug.o
++obj-$(CONFIG_MTK_SCHED_EXTENSION) += eas_plus.o debug.o tuning.o debug_aee.o
++
++ifdef CONFIG_MTK_AEE_IPANIC
++subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat
++endif
++
+diff --git a/kernel/sched/extension/debug.c b/kernel/sched/extension/debug.c
+index f00d428..886ecf0 100644
+--- a/kernel/sched/extension/debug.c
++++ b/kernel/sched/extension/debug.c
+@@ -5,7 +5,6 @@
+ 
+ #include <linux/cpufreq.h>
+ #include "sched.h"
+-#include "tune.h"
+ 
+ struct eas_data {
+ 	struct attribute_group *attr_group;
+@@ -47,15 +46,7 @@ int show_cpu_info(char *buf, int buf_size)
+ 			);
+ 
+ 		len += snprintf(buf+len, buf_size-len,
+-#ifdef CONFIG_SCHED_TUNE
+-			"boost=%4lu cfs=%4lu rt=%4lu (%s)\n",
+-
+-			/* cpu boost utilization */
+-			cpu_online(cpu)?stune_util(cpu,
+-					cpu_util_rt(cpu_rq(cpu))):0,
+-#else
+ 			"cfs=%4lu rt=%4lu (%s)\n",
+-#endif
+ 			/* cpu cfs utilization */
+ 			cpu_online(cpu)?cpu_util_cfs(cpu_rq(cpu)):0,
+ 
+diff --git a/kernel/sched/extension/debug_aee.c b/kernel/sched/extension/debug_aee.c
+new file mode 100644
+index 0000000..daf6fd1
+--- /dev/null
++++ b/kernel/sched/extension/debug_aee.c
+@@ -0,0 +1,733 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++ */
++
++#ifdef CONFIG_MTK_AEE_IPANIC
++/* for turn on/off debug.c's log */
++#define DEBUG 0
++
++#include <linux/sched.h>
++#include "mboot_params.h" /* aee's lib */
++#include "sched.h"
++
++/* sched: aee for sched/debug */
++#define TRYLOCK_NUM 10
++#include <linux/delay.h>
++#include <linux/sched/signal.h>
++
++/*
++ * from kernel/sched/debug.c
++ * Ease the printing of nsec fields:
++ */
++static long long nsec_high(unsigned long long nsec)
++{
++	if ((long long)nsec < 0) {
++		nsec = -nsec;
++		do_div(nsec, 1000000);
++		return -nsec;
++	}
++	do_div(nsec, 1000000);
++
++	return nsec;
++}
++
++static unsigned long nsec_low(unsigned long long nsec)
++{
++	if ((long long)nsec < 0)
++		nsec = -nsec;
++
++	return do_div(nsec, 1000000);
++}
++
++#define SPLIT_NS(x) (nsec_high(x), nsec_low(x))
++
++#ifdef CONFIG_CGROUP_SCHED
++static char group_path[PATH_MAX];
++
++static char *task_group_path(struct task_group *tg)
++{
++	if (autogroup_path(tg, group_path, PATH_MAX))
++		return group_path;
++
++	cgroup_path(tg->css.cgroup, group_path, PATH_MAX);
++
++	return group_path;
++}
++#endif
++
++static DEFINE_SPINLOCK(sched_debug_lock);
++
++static const char * const sched_tunable_scaling_names[] = {
++	"none",
++	"logaritmic",
++	"linear"
++}; /* kernel/sched/debug.c */
++
++char print_at_AEE_buffer[160];
++
++#define SEQ_printf_at_AEE(m, x...)		\
++do {						\
++	snprintf(print_at_AEE_buffer, sizeof(print_at_AEE_buffer), x);	\
++	aee_sram_fiq_log(print_at_AEE_buffer);	\
++} while (0)
++
++static void
++print_task_at_AEE(struct seq_file *m, struct rq *rq, struct task_struct *p)
++{
++#ifdef CONFIG_SCHEDSTATS
++	if (rq->curr == p) {
++#ifdef CONFIG_CGROUP_SCHED
++		SEQ_printf_at_AEE(m, "R %15s %5d %9lld.%06ld %9lld ",
++			p->comm,
++			task_pid_nr(p),
++			SPLIT_NS(p->se.vruntime),
++			(long long)(p->nvcsw + p->nivcsw));
++
++		SEQ_printf_at_AEE(m, "%5d ", p->prio);
++
++		SEQ_printf_at_AEE(m, "%9lld.%06ld %9lld.%06ld %9lld.%06ld ",
++			SPLIT_NS(p->se.statistics.wait_sum),
++			SPLIT_NS(p->se.sum_exec_runtime),
++			SPLIT_NS(p->se.statistics.sum_sleep_runtime));
++
++		SEQ_printf_at_AEE(m, "%s\n ", task_group_path(task_group(p)));
++
++#else
++		SEQ_printf_at_AEE(m, "R %15s %5d %9lld.%06ld %9lld ",
++			p->comm,
++			task_pid_nr(p),
++			SPLIT_NS(p->se.vruntime),
++			(long long)(p->nvcsw + p->nivcsw));
++
++		SEQ_printf_at_AEE(m, "%5d ", p->prio);
++
++		SEQ_printf_at_AEE(m, "%9lld.%06ld %9lld.%06ld %9lld.%06ld ",
++			SPLIT_NS(p->se.statistics.wait_sum),
++			SPLIT_NS(p->se.sum_exec_runtime),
++			SPLIT_NS(p->se.statistics.sum_sleep_runtime));
++#endif
++#ifdef CONFIG_NUMA_BALANCING
++	SEQ_printf_at_AEE(m, " %d %d", task_node(p), task_numa_group_id(p));
++#endif
++	} else {
++#ifdef CONFIG_CGROUP_SCHED
++		SEQ_printf_at_AEE(m, "R %15s %5d %9lld.%06ld %9lld ",
++			p->comm,
++			task_pid_nr(p),
++			SPLIT_NS(p->se.vruntime),
++			(long long)(p->nvcsw + p->nivcsw));
++
++		SEQ_printf_at_AEE(m, "%5d ", p->prio);
++
++		SEQ_printf_at_AEE(m, "%9lld.%06ld %9lld.%06ld %9lld.%06ld ",
++			SPLIT_NS(p->se.statistics.wait_sum),
++			SPLIT_NS(p->se.sum_exec_runtime),
++			SPLIT_NS(p->se.statistics.sum_sleep_runtime));
++
++		SEQ_printf_at_AEE(m, "%s\n ", task_group_path(task_group(p)));
++#else
++		SEQ_printf_at_AEE(m, "R %15s %5d %9lld.%06ld %9lld ",
++			p->comm,
++			task_pid_nr(p),
++			SPLIT_NS(p->se.vruntime),
++			(long long)(p->nvcsw + p->nivcsw));
++		SEQ_printf_at_AEE(m, "%5d ", p->prio);
++
++		SEQ_printf_at_AEE(m, "%9lld.%06ld %9lld.%06ld %9lld.%06ld ",
++			SPLIT_NS(p->se.statistics.wait_sum),
++			SPLIT_NS(p->se.sum_exec_runtime),
++			SPLIT_NS(p->se.statistics.sum_sleep_runtime));
++#endif
++#ifdef CONFIG_NUMA_BALANCING
++	SEQ_printf_at_AEE(m, " %d %d", task_node(p), task_numa_group_id(p));
++#endif
++	}
++#else
++	SEQ_printf_at_AEE(m, "%9lld.%06ld %9lu %9lld.%06ld",
++		0LL, 0L,
++		SPLIT_NS(p->se.sum_exec_runtime),
++		0LL, 0L);
++#endif
++}
++
++/* sched: add aee log */
++#define read_trylock_irqsave(lock, flags) \
++	({ \
++	 typecheck(unsigned long, flags); \
++	 local_irq_save(flags); \
++	 read_trylock(lock) ? \
++	 1 : ({ local_irq_restore(flags); 0; }); \
++	 })
++
++int read_trylock_n_irqsave(rwlock_t *lock,
++		unsigned long *flags, struct seq_file *m, char *msg)
++{
++	int locked, trylock_cnt = 0;
++
++	do {
++		locked = read_trylock_irqsave(lock, *flags);
++		trylock_cnt++;
++		mdelay(10);
++	} while ((!locked) && (trylock_cnt < TRYLOCK_NUM));
++
++	if (!locked) {
++#ifdef CONFIG_DEBUG_SPINLOCK
++		struct task_struct *owner = NULL;
++#endif
++		SEQ_printf_at_AEE(m, "Warning: fail to get lock in %s\n", msg);
++#ifdef CONFIG_DEBUG_SPINLOCK
++		if (lock->owner && lock->owner != SPINLOCK_OWNER_INIT)
++			owner = lock->owner;
++#ifdef CONFIG_SMP
++		SEQ_printf_at_AEE(m, " lock: %p, .magic: %08x, .owner: %s/%d",
++				lock, lock->magic,
++				owner ? owner->comm : "<<none>>",
++				owner ? task_pid_nr(owner) : -1);
++
++#ifdef CONFIG_ARM64
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d, value: %d\n",
++			lock->owner_cpu, lock->raw_lock.wait_lock.locked);
++#else
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d\n", lock->owner_cpu);
++#endif
++
++#else
++		SEQ_printf_at_AEE(m, " lock: %p, .magic: %08x, .owner: %s/%d",
++			   lock, lock->magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d\n", lock->owner_cpu);
++#endif
++#endif
++	}
++
++	return locked;
++}
++
++int raw_spin_trylock_n_irqsave(raw_spinlock_t *lock,
++		unsigned long *flags, struct seq_file *m, char *msg)
++{
++	int locked, trylock_cnt = 0;
++
++	do {
++		locked = raw_spin_trylock_irqsave(lock, *flags);
++		trylock_cnt++;
++		mdelay(10);
++	} while ((!locked) && (trylock_cnt < TRYLOCK_NUM));
++
++	if (!locked) {
++#ifdef CONFIG_DEBUG_SPINLOCK
++		struct task_struct *owner = NULL;
++#endif
++		SEQ_printf_at_AEE(m, "Warning: fail to get lock in %s\n", msg);
++#ifdef CONFIG_DEBUG_SPINLOCK
++		if (lock->owner && lock->owner != SPINLOCK_OWNER_INIT)
++			owner = lock->owner;
++#ifdef CONFIG_ARM64
++#ifdef CONFIG_SMP
++		SEQ_printf_at_AEE(m, " lock: %lx, .magic: %08x, .owner: %s/%d",
++			   (long)lock, lock->magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d",
++			   lock->owner_cpu);
++#else
++		SEQ_printf_at_AEE(m, " lock: %lx, .magic: %08x, .owner: %s/%d",
++			   (long)lock, lock->magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d, value: %d\n",
++			   lock->owner_cpu, lock->raw_lock.slock);
++#endif
++#else
++		SEQ_printf_at_AEE(m, " lock: %x, .magic: %08x, .owner: %s/%d",
++			   (int)lock, lock->magic,
++				owner ? owner->comm : "<<none>>",
++				owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d, value: %d\n",
++				lock->owner_cpu, lock->raw_lock.slock);
++#endif
++#endif
++	}
++
++	return locked;
++}
++
++int spin_trylock_n_irqsave(spinlock_t *lock,
++		unsigned long *flags, struct seq_file *m, char *msg)
++{
++	int locked, trylock_cnt = 0;
++
++	do {
++		locked = spin_trylock_irqsave(lock, *flags);
++		trylock_cnt++;
++		mdelay(10);
++
++	} while ((!locked) && (trylock_cnt < TRYLOCK_NUM));
++
++	if (!locked) {
++#ifdef CONFIG_DEBUG_SPINLOCK
++		raw_spinlock_t rlock = lock->rlock;
++		struct task_struct *owner = NULL;
++#endif
++		SEQ_printf_at_AEE(m, "Warning: fail to get lock in %s\n", msg);
++#ifdef CONFIG_DEBUG_SPINLOCK
++		if (rlock.owner && rlock.owner != SPINLOCK_OWNER_INIT)
++			owner = rlock.owner;
++#ifdef CONFIG_ARM64
++#ifdef CONFIG_SMP
++		SEQ_printf_at_AEE(m, " lock: %lx, .magic: %08x, .owner: %s/%d",
++			   (long)&rlock, rlock.magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, " .owner_cpu: %d, pending: %u",
++			   rlock.owner_cpu,
++			   rlock.raw_lock.pending);
++#else
++		SEQ_printf_at_AEE(m, " lock: %lx, .magic: %08x, .owner: %s/%d",
++			   (long)&rlock, rlock.magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d, value: %d\n",
++			   rlock.owner_cpu, rlock.raw_lock.slock);
++#endif
++#else
++		SEQ_printf_at_AEE(m, " lock: %x, .magic: %08x, .owner: %s/%d",
++			   (int)&rlock, rlock.magic,
++			   owner ? owner->comm : "<<none>>",
++			   owner ? task_pid_nr(owner) : -1);
++		SEQ_printf_at_AEE(m, ".owner_cpu: %d, value: %d\n",
++			    rlock.owner_cpu, rlock.raw_lock.slock);
++#endif
++#endif
++	}
++
++	return locked;
++}
++static void print_rq_at_AEE(struct seq_file *m, struct rq *rq, int rq_cpu)
++{
++	struct task_struct *g, *p;
++
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "runnable tasks:\n");
++	SEQ_printf_at_AEE(m,
++	"            task   PID         tree-key  switches  prio     wait-time             sum-exec        sum-sleep\n");
++	SEQ_printf_at_AEE(m, "---------------------------------------------------\n");
++
++	rcu_read_lock();
++	for_each_process_thread(g, p) {
++		/*
++		 * if (task_cpu(p) != rq_cpu)
++		 * sched: only output the runnable tasks,
++		 * rather than ALL tasks in runqueues
++		 */
++		if (!p->on_rq || task_cpu(p) != rq_cpu)
++			continue;
++
++		print_task_at_AEE(m, rq, p);
++	}
++	rcu_read_unlock();
++}
++
++#ifdef CONFIG_FAIR_GROUP_SCHED
++static void print_cfs_group_stats_at_AEE(struct seq_file *m,
++		int cpu, struct task_group *tg)
++{
++	struct sched_entity *se = tg->se[cpu];
++
++#define P(F)		SEQ_printf_at_AEE(m, "  .%-30s: %lld\n",	#F, (long long)F)
++#define P_SCHEDSTAT(F)	SEQ_printf_at_AEE(m, "  .%-30s: %lld\n",	#F, (long long)schedstat_val(F))
++#define PN(F)		SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #F, SPLIT_NS((long long)F))
++#define PN_SCHEDSTAT(F)	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #F, SPLIT_NS((long long)schedstat_val(F)))
++
++	if (!se)
++		return;
++
++	PN(se->exec_start);
++	PN(se->vruntime);
++	PN(se->sum_exec_runtime);
++	if (schedstat_enabled()) {
++		PN_SCHEDSTAT(se->statistics.wait_start);
++		PN_SCHEDSTAT(se->statistics.sleep_start);
++		PN_SCHEDSTAT(se->statistics.block_start);
++		PN_SCHEDSTAT(se->statistics.sleep_max);
++		PN_SCHEDSTAT(se->statistics.block_max);
++		PN_SCHEDSTAT(se->statistics.exec_max);
++		PN_SCHEDSTAT(se->statistics.slice_max);
++		PN_SCHEDSTAT(se->statistics.wait_max);
++		PN_SCHEDSTAT(se->statistics.wait_sum);
++		P_SCHEDSTAT(se->statistics.wait_count);
++	}
++	P(se->load.weight);
++	P(se->runnable_weight);
++#ifdef CONFIG_SMP
++	P(se->avg.load_avg);
++	P(se->avg.util_avg);
++	P(se->avg.runnable_load_avg);
++#endif
++#undef PN
++#undef P
++}
++#endif
++
++void print_cfs_rq_at_AEE(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
++{
++	s64 MIN_vruntime = -1, min_vruntime, max_vruntime = -1,
++		spread, rq0_min_vruntime, spread0;
++	struct rq *rq = cpu_rq(cpu);
++	struct sched_entity *last;
++	unsigned long flags;
++	int locked;
++#ifdef CONFIG_FAIR_GROUP_SCHED
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "cfs_rq[%d]:%s\n", cpu, task_group_path(cfs_rq->tg));
++#else
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "cfs_rq[%d]:\n", cpu);
++#endif
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "exec_clock",
++			SPLIT_NS(cfs_rq->exec_clock));
++
++	locked = raw_spin_trylock_n_irqsave(&rq->lock,
++			&flags, m, "print_cfs_rq_at_AEE");
++	if (rb_first_cached(&cfs_rq->tasks_timeline))
++		MIN_vruntime = (__pick_first_entity(cfs_rq))->vruntime;
++	last = __pick_last_entity(cfs_rq);
++	if (last)
++		max_vruntime = last->vruntime;
++	min_vruntime = cfs_rq->min_vruntime;
++	rq0_min_vruntime = cpu_rq(0)->cfs.min_vruntime;
++	if (locked)
++		raw_spin_unlock_irqrestore(&rq->lock, flags);
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "MIN_vruntime",
++			SPLIT_NS(MIN_vruntime));
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "min_vruntime",
++			SPLIT_NS(min_vruntime));
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "max_vruntime",
++			SPLIT_NS(max_vruntime));
++
++	spread = max_vruntime - MIN_vruntime;
++#ifdef DEBUG
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "spread",
++			SPLIT_NS(spread));
++#endif
++	spread0 = min_vruntime - rq0_min_vruntime;
++#ifdef DEBUG
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "spread0",
++		SPLIT_NS(spread0));
++	SEQ_printf_at_AEE(m, "  .%-30s: %d\n", "nr_spread_over",
++		cfs_rq->nr_spread_over);
++#endif
++
++	SEQ_printf_at_AEE(m, "  .%-30s: %d\n",
++			"nr_running", cfs_rq->nr_running);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "load", cfs_rq->load.weight);
++#ifdef CONFIG_SMP
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "runnable_weight", cfs_rq->runnable_weight);
++
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "load_avg",
++			cfs_rq->avg.load_avg);
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "runnable_load_avg",
++			cfs_rq->avg.runnable_load_avg);
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "util_avg",
++			cfs_rq->avg.util_avg);
++	SEQ_printf_at_AEE(m, "  .%-30s: %u\n", "util_est_enqueued",
++			cfs_rq->avg.util_est.enqueued);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "removed.load_avg",
++			cfs_rq->removed.load_avg);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "removed.util_avg",
++			cfs_rq->removed.util_avg);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "removed.runnable_sum",
++			cfs_rq->removed.runnable_sum);
++
++#ifdef CONFIG_FAIR_GROUP_SCHED
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "tg_load_avg_contrib",
++			cfs_rq->tg_load_avg_contrib);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", "tg_load_avg",
++			atomic_long_read(&cfs_rq->tg->load_avg));
++#endif
++#endif
++#ifdef CONFIG_CFS_BANDWIDTH
++	SEQ_printf_at_AEE(m, "  .%-30s: %d\n", "throttled",
++			cfs_rq->throttled);
++	SEQ_printf_at_AEE(m, "  .%-30s: %d\n", "throttle_count",
++			cfs_rq->throttle_count);
++#endif
++
++#ifdef CONFIG_FAIR_GROUP_SCHED
++	print_cfs_group_stats_at_AEE(m, cpu, cfs_rq->tg);
++#endif
++}
++
++#define for_each_leaf_cfs_rq(rq, cfs_rq) \
++	list_for_each_entry_rcu(cfs_rq, &rq->leaf_cfs_rq_list, leaf_cfs_rq_list)
++
++
++void print_cfs_stats_at_AEE(struct seq_file *m, int cpu)
++{
++	struct cfs_rq *cfs_rq;
++
++	rcu_read_lock();
++	cfs_rq = &cpu_rq(cpu)->cfs;
++	/* sched: only output / cgroup schedule info */
++	print_cfs_rq_at_AEE(m, cpu, cfs_rq);
++	rcu_read_unlock();
++}
++
++void print_rt_rq_at_AEE(struct seq_file *m, int cpu, struct rt_rq *rt_rq)
++{
++#ifdef CONFIG_RT_GROUP_SCHED
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "rt_rq[%d]:%s\n", cpu, task_group_path(rt_rq->tg));
++#else
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "rt_rq[%d]:\n", cpu);
++#endif
++
++
++#define P(x) \
++	SEQ_printf_at_AEE(m, "  .%-30s: %lld\n", #x, (long long)(rt_rq->x))
++#define PU(x) \
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #x, (unsigned long)(rt_rq->x))
++#define PN(x) \
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #x, SPLIT_NS(rt_rq->x))
++
++	P(rt_nr_running);
++#ifdef CONFIG_SMP
++	PU(rt_nr_migratory);
++#endif
++
++	P(rt_throttled);
++	PN(rt_time);
++	PN(rt_runtime);
++
++#undef PN
++#undef PU
++#undef P
++}
++
++
++#ifdef CONFIG_RT_GROUP_SCHED
++
++static inline struct task_group *next_task_group(struct task_group *tg)
++{
++	do {
++		tg = list_entry_rcu(tg->list.next,
++			typeof(struct task_group), list);
++	} while (&tg->list != &task_groups && task_group_is_autogroup(tg));
++
++	if (&tg->list == &task_groups)
++		tg = NULL;
++
++	return tg;
++}
++
++#define for_each_rt_rq(rt_rq, iter, rq)					\
++	for (iter = container_of(&task_groups, typeof(*iter), list);	\
++		(iter = next_task_group(iter)) &&			\
++		(rt_rq = iter->rt_rq[cpu_of(rq)]);)
++
++#else /* !CONFIG_RT_GROUP_SCHED */
++
++#define for_each_rt_rq(rt_rq, iter, rq) \
++	for ((void) iter, rt_rq = &rq->rt; rt_rq; rt_rq = NULL)
++
++#endif
++
++void print_rt_stats_at_AEE(struct seq_file *m, int cpu)
++{
++	struct rt_rq *rt_rq;
++
++	rt_rq = &cpu_rq(cpu)->rt;
++
++	rcu_read_lock();
++	/* sched: only output / cgroup schedule info */
++	print_rt_rq_at_AEE(m, cpu, rt_rq);
++	rcu_read_unlock();
++}
++
++void print_dl_rq_at_AEE(struct seq_file *m, int cpu, struct dl_rq *dl_rq)
++{
++	struct dl_bw *dl_bw;
++
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "dl_rq[%d]:\n", cpu);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n",
++		"dl_nr_running", dl_rq->dl_nr_running);
++
++#define PU(x) \
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #x, (unsigned long)(dl_rq->x))
++
++	PU(dl_nr_running);
++#ifdef CONFIG_SMP
++	PU(dl_nr_migratory);
++	dl_bw = &cpu_rq(cpu)->rd->dl_bw;
++#else
++	dl_bw = &dl_rq->dl_bw;
++#endif
++	SEQ_printf_at_AEE(m, "  .%-30s: %lld\n", "dl_bw->bw", dl_bw->bw);
++	SEQ_printf_at_AEE(m, "  .%-30s: %lld\n", "dl_bw->total_bw", dl_bw->total_bw);
++
++#undef PU
++}
++
++void print_dl_stats_at_AEE(struct seq_file *m, int cpu)
++{
++	print_dl_rq_at_AEE(m, cpu, &cpu_rq(cpu)->dl);
++}
++
++static void print_cpu_at_AEE(struct seq_file *m, int cpu)
++{
++	struct rq *rq = cpu_rq(cpu);
++	unsigned long flags;
++	int locked;
++
++#ifdef CONFIG_X86
++	{
++		unsigned int freq = cpu_khz ? : 1;
++
++		SEQ_printf_at_AEE(m, "cpu#%d, %u.%03u MHz\n",
++			   cpu, freq / 1000, (freq % 1000));
++	}
++#else
++	/* sched: add cpu info */
++	SEQ_printf_at_AEE(m, "cpu#%d: %s\n", cpu,
++			cpu_is_offline(cpu) ? "Offline" : "Online");
++#endif
++
++#define P(x) \
++do { \
++	if (sizeof(rq->x) == 4) \
++		SEQ_printf_at_AEE(m, "  .%-30s: %ld\n", \
++		#x, (long)(rq->x)); \
++	else \
++		SEQ_printf_at_AEE(m, "  .%-30s: %lld\n", \
++		#x, (long long)(rq->x)); \
++} while (0)
++
++#define PN(x) \
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", #x, SPLIT_NS(rq->x))
++
++	P(nr_running);
++	SEQ_printf_at_AEE(m, "  .%-30s: %lu\n", "load",
++		   rq->load.weight);
++#ifdef DEBUG
++	P(nr_switches);
++#endif
++	P(nr_load_updates);
++	P(nr_uninterruptible);
++	PN(next_balance);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld\n",
++			"curr->pid", (long)(task_pid_nr(rq->curr)));
++	PN(clock);
++	SEQ_printf_at_AEE(m, "  .%-30s: %ld %ld %ld %ld %ld\n", "cpu_load",
++			(long)(rq->cpu_load[0]),
++			(long)(rq->cpu_load[1]),
++			(long)(rq->cpu_load[2]),
++			(long)(rq->cpu_load[3]),
++			(long)(rq->cpu_load[4]));
++
++#undef P
++#undef PN
++
++#ifdef CONFIG_SMP
++#define P64(n) SEQ_printf_at_AEE(m, "  .%-30s: %lld\n", #n, rq->n)
++	P64(avg_idle);
++	P64(max_idle_balance_cost);
++#undef P64
++#endif
++
++#define P(n) SEQ_printf_at_AEE(m, "  .%-30s: %d\n", #n, schedstat_val(rq->n))
++	if (schedstat_enabled()) {
++		P(yld_count);
++		P(sched_count);
++		P(sched_goidle);
++		P(ttwu_count);
++		P(ttwu_local);
++	}
++#undef P
++
++	locked = spin_trylock_n_irqsave(&sched_debug_lock,
++			&flags, m, "print_cpu_at_AEE");
++	print_cfs_stats_at_AEE(m, cpu);
++	print_rt_stats_at_AEE(m, cpu);
++	print_dl_stats_at_AEE(m, cpu);
++
++	rcu_read_lock();
++	print_rq_at_AEE(m, rq, cpu);
++	SEQ_printf_at_AEE(m, "============================================\n");
++	rcu_read_unlock();
++
++	if (locked)
++		spin_unlock_irqrestore(&sched_debug_lock, flags);
++}
++
++static void sched_debug_header_at_AEE(struct seq_file *m)
++{
++	u64 sched_clk, cpu_clk;
++	unsigned long flags;
++
++	local_irq_save(flags);
++	sched_clk = sched_clock();
++	cpu_clk = local_clock();
++	local_irq_restore(flags);
++
++	SEQ_printf_at_AEE(m, "Sched Debug Version: v0.11, %s %.*s\n",
++		init_utsname()->release,
++		(int)strcspn(init_utsname()->version, " "),
++		init_utsname()->version);
++
++#define P(x) \
++	SEQ_printf_at_AEE(m, "%-40s: %lld\n", #x, (long long)(x))
++#define PN(x) \
++	SEQ_printf_at_AEE(m, "%-40s: %lu\n", #x, SPLIT_NS(x))
++	PN(sched_clk);
++	PN(cpu_clk);
++	P(jiffies);
++#ifdef CONFIG_HAVE_UNSTABLE_SCHED_CLOCK
++	P(sched_clock_stable());
++#endif
++#undef PN
++#undef P
++
++	SEQ_printf_at_AEE(m, "\n");
++	SEQ_printf_at_AEE(m, "sysctl_sched\n");
++
++#define P(x) \
++	SEQ_printf_at_AEE(m, "  .%-40s: %lld\n", #x, (long long)(x))
++#define PN(x) \
++	SEQ_printf_at_AEE(m, "  .%-40s: %lu\n", #x, SPLIT_NS(x))
++	PN(sysctl_sched_latency);
++	PN(sysctl_sched_min_granularity);
++	PN(sysctl_sched_wakeup_granularity);
++	P(sysctl_sched_child_runs_first);
++	P(sysctl_sched_features);
++#undef PN
++#undef P
++
++	SEQ_printf_at_AEE(m, "  .%-40s: %d (%s)\n",
++		"sysctl_sched_tunable_scaling",
++		sysctl_sched_tunable_scaling,
++		sched_tunable_scaling_names[sysctl_sched_tunable_scaling]);
++	SEQ_printf_at_AEE(m, "\n");
++}
++
++void sysrq_sched_debug_show_at_AEE(void)
++{
++	int cpu;
++	unsigned long flags;
++	int locked;
++
++	sched_debug_header_at_AEE(NULL);
++	locked = read_trylock_n_irqsave(&tasklist_lock,
++			&flags, NULL, "sched_debug_show_at_AEE");
++
++	for_each_possible_cpu(cpu) {
++		print_cpu_at_AEE(NULL, cpu);
++	}
++	if (locked)
++		read_unlock_irqrestore(&tasklist_lock, flags);
++}
++
++#endif /* end CONFIG_MTK_AEE_IPANIC */
+diff --git a/kernel/sched/extension/eas_plus.c b/kernel/sched/extension/eas_plus.c
+index 662fdbe..5c28b50 100644
+--- a/kernel/sched/extension/eas_plus.c
++++ b/kernel/sched/extension/eas_plus.c
+@@ -4,8 +4,60 @@
+  */
+ #include "sched.h"
+ #include <trace/events/sched.h>
++#ifdef CONFIG_MTK_TASK_TURBO
++#include <mt-plat/turbo_common.h>
++#endif
+ #include "../../drivers/misc/mediatek/base/power/include/mtk_upower.h"
+ 
++DEFINE_PER_CPU(struct task_struct*, migrate_task);
++static int idle_pull_cpu_stop(void *data)
++{
++	int ret;
++	int src_cpu = cpu_of((struct rq *)data);
++	struct task_struct *p;
++
++	p = per_cpu(migrate_task, src_cpu);
++	ret = active_load_balance_cpu_stop(data);
++	put_task_struct(p);
++	return ret;
++}
++
++int
++migrate_running_task(int dst_cpu, struct task_struct *p, struct rq *src_rq)
++{
++	unsigned long flags;
++	unsigned int force = 0;
++	int src_cpu = cpu_of(src_rq);
++
++	/* now we have a candidate */
++	raw_spin_lock_irqsave(&src_rq->lock, flags);
++	if (!src_rq->active_balance &&
++			(task_rq(p) == src_rq) && p->state != TASK_DEAD) {
++		get_task_struct(p);
++		src_rq->push_cpu = dst_cpu;
++		per_cpu(migrate_task, src_cpu) = p;
++		trace_sched_migrate(p, cpu_of(src_rq), src_rq->push_cpu,
++				MIGR_IDLE_RUNNING);
++		src_rq->active_balance = MIGR_IDLE_RUNNING; /* idle pull */
++		force = 1;
++	}
++	raw_spin_unlock_irqrestore(&src_rq->lock, flags);
++	if (force) {
++		if (!stop_one_cpu_nowait(cpu_of(src_rq),
++					idle_pull_cpu_stop,
++					src_rq, &src_rq->active_balance_work)) {
++			put_task_struct(p); /* out of rq->lock */
++			raw_spin_lock_irqsave(&src_rq->lock, flags);
++			src_rq->active_balance = 0;
++			per_cpu(migrate_task, src_cpu) = NULL;
++			force = 0;
++			raw_spin_unlock_irqrestore(&src_rq->lock, flags);
++		}
++	}
++
++	return force;
++}
++
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+ /*
+  * The cpu types are distinguished using a list of perf_order_domains
+@@ -156,8 +208,10 @@ inline unsigned int cpu_is_fastest(int cpu)
+ {
+ 	struct list_head *pos;
+ 
+-	if (!pod_is_ready())
++	if (!pod_is_ready()) {
++		printk_deferred("Perf order domain is not ready!\n");
+ 		return -1;
++	}
+ 
+ 	pos = &perf_order_cpu_domain(cpu)->perf_order_domains;
+ 	return pos == perf_order_domains.next;
+@@ -169,8 +223,10 @@ inline unsigned int cpu_is_slowest(int cpu)
+ {
+ 	struct list_head *pos;
+ 
+-	if (!pod_is_ready())
++	if (!pod_is_ready()) {
++		printk_deferred("Perf order domain is not ready!\n");
+ 		return -1;
++	}
+ 
+ 	pos = &perf_order_cpu_domain(cpu)->perf_order_domains;
+ 	return list_is_last(pos, &perf_order_domains);
+@@ -181,11 +237,1002 @@ bool is_intra_domain(int prev, int target)
+ {
+ 	struct perf_order_domain *perf_domain = NULL;
+ 
+-	if (!pod_is_ready())
++	if (!pod_is_ready()) {
++		printk_deferred("Perf order domain is not ready!\n");
+ 		return 0;
++	}
+ 
+ 	perf_domain = per_cpu(perf_order_cpu_domain, prev);
+ 
+ 	return cpumask_test_cpu(target, &perf_domain->cpus);
+ }
+ #endif
++
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++
++int task_prefer_little(struct task_struct *p)
++{
++	if (cpu_prefer(p) == SCHED_PREFER_LITTLE)
++		return 1;
++
++	return 0;
++}
++
++int task_prefer_big(struct task_struct *p)
++{
++	if (cpu_prefer(p) == SCHED_PREFER_BIG)
++		return 1;
++
++	return 0;
++}
++
++int task_prefer_match(struct task_struct *p, int cpu)
++{
++	if (cpu_prefer(p) == SCHED_PREFER_NONE)
++		return 1;
++
++	if (task_prefer_little(p) && cpu_is_slowest(cpu))
++		return 1;
++
++	if (task_prefer_big(p) && cpu_is_fastest(cpu))
++		return 1;
++
++	return 0;
++}
++
++inline int hinted_cpu_prefer(int task_prefer)
++{
++	if (task_prefer <= SCHED_PREFER_NONE || task_prefer >= SCHED_PREFER_END)
++		return 0;
++
++	return 1;
++}
++
++int select_task_prefer_cpu(struct task_struct *p, int new_cpu)
++{
++	int task_prefer;
++	struct perf_order_domain *domain;
++	struct perf_order_domain *tmp_domain[5] = {0, 0, 0, 0, 0};
++	int i, iter_domain, domain_cnt = 0;
++	int iter_cpu;
++	struct cpumask *tsk_cpus_allow = &p->cpus_allowed;
++#ifdef CONFIG_MTK_TASK_TURBO
++	unsigned long spare_cap, max_spare_cap = 0;
++	int max_spare_cpu = -1;
++#endif
++
++	task_prefer = cpu_prefer(p);
++
++	if (!hinted_cpu_prefer(task_prefer) && !cpu_isolated(new_cpu))
++		return new_cpu;
++
++	for_each_perf_domain_ascending(domain) {
++		tmp_domain[domain_cnt] = domain;
++		domain_cnt++;
++	}
++
++	for (i = 0; i < domain_cnt; i++) {
++		iter_domain = (task_prefer == SCHED_PREFER_BIG) ?
++				domain_cnt-i-1 : i;
++		domain = tmp_domain[iter_domain];
++
++#ifdef CONFIG_MTK_TASK_TURBO
++		/* check fastest domain for turbo task*/
++		if (is_turbo_task(p) && i != 0)
++			break;
++#endif
++
++		if (cpumask_test_cpu(new_cpu, &domain->possible_cpus)
++			&& !cpu_isolated(new_cpu))
++			return new_cpu;
++
++		for_each_cpu(iter_cpu, &domain->possible_cpus) {
++
++			/* tsk with prefer idle to find bigger idle cpu */
++			if (!cpu_online(iter_cpu) ||
++				!cpumask_test_cpu(iter_cpu, tsk_cpus_allow) ||
++				cpu_isolated(iter_cpu))
++				continue;
++
++			/* favoring tasks that prefer idle cpus
++			 * to improve latency.
++			 */
++			if (idle_cpu(iter_cpu))
++				return iter_cpu;
++#ifdef CONFIG_MTK_TASK_TURBO
++			if (is_turbo_task(p)) {
++				spare_cap = capacity_spare_without(iter_cpu, p);
++
++				if (spare_cap > max_spare_cap) {
++					max_spare_cap = spare_cap;
++					max_spare_cpu = iter_cpu;
++				}
++			}
++#endif
++		}
++	}
++
++#ifdef CONFIG_MTK_TASK_TURBO
++	if (is_turbo_task(p) && (max_spare_cpu > 0))
++		return max_spare_cpu;
++#endif
++	return new_cpu;
++}
++
++void select_task_prefer_cpu_fair(struct task_struct *p, int *result)
++{
++	int task_prefer;
++	int cpu, new_cpu;
++
++	task_prefer = cpu_prefer(p);
++
++	cpu = (*result & LB_CPU_MASK);
++
++	if (task_prefer_match(p, cpu))
++		return;
++
++	new_cpu = select_task_prefer_cpu(p, cpu);
++
++	if ((new_cpu >= 0)  && (new_cpu != cpu))
++		*result = new_cpu | LB_CPU_PREFER;
++}
++
++int task_prefer_fit(struct task_struct *p, int cpu)
++{
++	if (cpu_prefer(p) == SCHED_PREFER_NONE)
++		return 0;
++
++	if (task_prefer_little(p) && cpu_is_slowest(cpu))
++		return 1;
++
++	if (task_prefer_big(p) && cpu_is_fastest(cpu))
++		return 1;
++
++	return 0;
++}
++
++int
++task_prefer_match_on_cpu(struct task_struct *p, int src_cpu, int target_cpu)
++{
++	/* No need to migrate*/
++	if (is_intra_domain(src_cpu, target_cpu))
++		return 1;
++
++	if (cpu_prefer(p) == SCHED_PREFER_NONE)
++		return 1;
++
++	if (task_prefer_little(p) && cpu_is_slowest(src_cpu))
++		return 1;
++
++	if (task_prefer_big(p) && cpu_is_fastest(src_cpu))
++		return 1;
++
++	return 0;
++}
++
++inline int valid_cpu_prefer(int task_prefer)
++{
++	if (task_prefer < SCHED_PREFER_NONE || task_prefer >= SCHED_PREFER_END)
++		return 0;
++
++	return 1;
++}
++
++
++#endif
++
++#ifdef CONFIG_MTK_IDLE_BALANCE_ENHANCEMENT
++static inline struct task_struct *task_of(struct sched_entity *se)
++{
++	return container_of(se, struct task_struct, se);
++}
++
++static struct sched_entity *__pick_next_entity(struct sched_entity *se)
++{
++	struct rb_node *next = rb_next(&se->run_node);
++
++	if (!next)
++		return NULL;
++
++	return rb_entry(next, struct sched_entity, run_node);
++
++}
++
++/* runqueue "owned" by this group */
++static inline struct cfs_rq *group_cfs_rq(struct sched_entity *grp)
++{
++	return grp->my_q;
++
++}
++
++/* must hold runqueue lock for queue se is currently on */
++static const int idle_prefer_max_tasks = 5;
++static struct sched_entity
++*get_idle_prefer_task(int cpu, int target_cpu, int check_min_cap,
++		struct task_struct **backup_task, int *backup_cpu)
++{
++	int num_tasks = idle_prefer_max_tasks;
++	const struct cpumask *target_mask = NULL;
++	int src_capacity;
++	unsigned int util_min = 0;
++	struct cfs_rq *cfs_rq;
++	struct sched_entity *se;
++
++	if (target_cpu >= 0)
++		target_mask = cpumask_of(target_cpu);
++	else
++		return NULL;
++
++	/* The currently running task is not on the runqueue
++	 *	a. idle prefer
++	 *	b. task_capacity > belonged CPU
++	 */
++	src_capacity = capacity_orig_of(cpu);
++	cfs_rq = &cpu_rq(cpu)->cfs;
++	se = __pick_first_entity(cfs_rq);
++	while (num_tasks && se) {
++		if (entity_is_task(se) &&
++		    cpumask_intersects(target_mask,
++				       &(task_of(se)->cpus_allowed))) {
++			struct task_struct *p;
++
++			p = task_of(se);
++#ifdef CONFIG_UCLAMP_TASK
++			util_min = uclamp_task(p);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++			if (!task_prefer_match_on_cpu(p, cpu, target_cpu))
++				return se;
++#endif
++
++			if (check_min_cap && util_min >= src_capacity)
++				return se;
++
++			if (uclamp_latency_sensitive(task_of(se)) &&
++					cpu_rq(cpu)->nr_running > 1) {
++				if (!check_min_cap)
++					return se;
++
++				if (backup_task && !*backup_task) {
++					*backup_cpu = cpu;
++					/* get task and selection inside
++					 * rq lock
++					 */
++					*backup_task = task_of(se);
++					get_task_struct(*backup_task);
++				}
++			}
++		}
++		se = __pick_next_entity(se);
++		num_tasks--;
++	}
++
++	return NULL;
++}
++
++static void
++slowest_domain_idle_prefer_pull(int this_cpu, struct task_struct **p,
++			     struct rq **target)
++{
++	int cpu, backup_cpu;
++	struct sched_entity *se = NULL;
++	struct task_struct  *backup_task = NULL;
++	struct perf_order_domain *domain;
++	struct list_head *pos;
++	int selected = 0;
++	struct rq *rq;
++	unsigned long flags;
++	int check_min_cap;
++
++	/* 1. select a runnable task
++	 *     idle prefer
++	 *
++	 *     order: fast to slow perf domain
++	 */
++
++	if (cpu_isolated(this_cpu))
++		return;
++	check_min_cap = 0;
++	list_for_each(pos, &perf_order_domains) {
++		domain = list_entry(pos, struct perf_order_domain,
++				perf_order_domains);
++
++		for_each_cpu(cpu, &domain->cpus) {
++			if (cpu == this_cpu)
++				continue;
++			if (cpu_isolated(cpu))
++				continue;
++
++			rq = cpu_rq(cpu);
++			raw_spin_lock_irqsave(&rq->lock, flags);
++
++			se = get_idle_prefer_task(cpu, this_cpu,
++				check_min_cap, &backup_task, &backup_cpu);
++			if (se && entity_is_task(se) &&
++			    cpumask_test_cpu(this_cpu,
++					     &(task_of(se))->cpus_allowed)) {
++				selected = 1;
++				/* get task and selection inside rq lock  */
++				*p = task_of(se);
++				get_task_struct(*p);
++
++				*target = rq;
++			}
++
++			raw_spin_unlock_irqrestore(&rq->lock, flags);
++
++			if (selected) {
++				/* To put task out of rq lock */
++				if (backup_task)
++					put_task_struct(backup_task);
++				return;
++			}
++		}
++	}
++
++	if (backup_task) {
++		*p = backup_task;
++		*target = cpu_rq(backup_cpu);
++		return;
++	}
++}
++
++static void
++fastest_domain_idle_prefer_pull(int this_cpu, struct task_struct **p,
++						struct rq **target)
++{
++	int cpu, backup_cpu;
++	struct sched_entity *se = NULL;
++	struct task_struct  *backup_task = NULL;
++	struct perf_order_domain *perf_domain = NULL, *domain;
++	struct list_head *pos;
++	int selected = 0;
++	struct rq *rq;
++	unsigned long flags;
++	int check_min_cap;
++#ifdef CONFIG_UCLAMP_TASK
++	int target_capacity;
++#endif
++
++	perf_domain = per_cpu(perf_order_cpu_domain, this_cpu);
++
++	/* 1. select a runnable task
++	 *
++	 * first candidate:
++	 *     capacity_min in slow domain
++	 *
++	 *     order: target->next to slow perf domain
++	 */
++	if (cpu_isolated(this_cpu))
++		return;
++	check_min_cap = 1;
++	list_for_each(pos, &perf_domain->perf_order_domains) {
++		domain = list_entry(pos, struct perf_order_domain,
++				perf_order_domains);
++
++		for_each_cpu(cpu, &domain->cpus) {
++			if (cpu == this_cpu)
++				continue;
++			if (cpu_isolated(cpu))
++				continue;
++
++			rq = cpu_rq(cpu);
++			raw_spin_lock_irqsave(&rq->lock, flags);
++
++			se = get_idle_prefer_task(cpu, this_cpu,
++				check_min_cap, &backup_task, &backup_cpu);
++			if (se && entity_is_task(se) &&
++			    cpumask_test_cpu(this_cpu,
++					     &(task_of(se))->cpus_allowed)) {
++				selected = 1;
++				/* get task and selection inside rq lock  */
++				*p = task_of(se);
++				get_task_struct(*p);
++
++				*target = rq;
++			}
++
++			raw_spin_unlock_irqrestore(&rq->lock, flags);
++
++			if (selected) {
++				/* To put task out of rq lock */
++				if (backup_task)
++					put_task_struct(backup_task);
++				return;
++			}
++		}
++
++		if (list_is_last(pos, &perf_order_domains))
++			break;
++	}
++
++	/* backup candidate:
++	 *     idle prefer
++	 *
++	 *     order: fastest to target perf domain
++	 */
++	check_min_cap = 0;
++	list_for_each(pos, &perf_order_domains) {
++		domain = list_entry(pos, struct perf_order_domain,
++				perf_order_domains);
++
++		for_each_cpu(cpu, &domain->cpus) {
++			if (cpu == this_cpu)
++				continue;
++			if (cpu_isolated(cpu))
++				continue;
++
++			rq = cpu_rq(cpu);
++			raw_spin_lock_irqsave(&rq->lock, flags);
++
++			se = get_idle_prefer_task(cpu, this_cpu,
++				check_min_cap, &backup_task, &backup_cpu);
++
++			if (se && entity_is_task(se) &&
++			    cpumask_test_cpu(this_cpu,
++					     &(task_of(se)->cpus_allowed))) {
++				selected = 1;
++				/* get task and selection inside rq lock  */
++				*p = task_of(se);
++				get_task_struct(*p);
++
++				*target = rq;
++			}
++
++			raw_spin_unlock_irqrestore(&rq->lock, flags);
++
++			if (selected) {
++				/* To put task out of rq lock */
++				if (backup_task)
++					put_task_struct(backup_task);
++				return;
++			}
++		}
++
++		if (cpumask_test_cpu(this_cpu, &domain->cpus))
++			break;
++	}
++
++	if (backup_task) {
++		*p = backup_task;
++		*target = cpu_rq(backup_cpu);
++		return;
++	}
++
++	/* 2. select a running task
++	 *     order: target->next to slow perf domain
++	 * 3. turning = true, pick a runnable task from slower domain
++	 */
++	list_for_each(pos, &perf_domain->perf_order_domains) {
++		domain = list_entry(pos, struct perf_order_domain,
++				perf_order_domains);
++
++		for_each_cpu(cpu, &domain->cpus) {
++			if (cpu == this_cpu)
++				continue;
++			if (cpu_isolated(cpu))
++				continue;
++
++			rq = cpu_rq(cpu);
++#ifdef CONFIG_UCLAMP_TASK
++			raw_spin_lock_irqsave(&rq->lock, flags);
++
++			se = rq->cfs.curr;
++			if (!se) {
++				raw_spin_unlock_irqrestore(&rq->lock, flags);
++				continue;
++			}
++			if (!entity_is_task(se)) {
++				struct cfs_rq *cfs_rq;
++
++				cfs_rq = group_cfs_rq(se);
++				while (cfs_rq) {
++					se = cfs_rq->curr;
++					if (!entity_is_task(se))
++						cfs_rq = group_cfs_rq(se);
++					else
++						cfs_rq = NULL;
++				}
++			}
++
++			target_capacity = capacity_orig_of(cpu);
++			if (se && entity_is_task(se) &&
++			     (uclamp_task(task_of(se)) >= target_capacity) &&
++			     cpumask_test_cpu(this_cpu,
++					      &((task_of(se))->cpus_allowed))) {
++				selected = 1;
++				/* get task and selection inside rq lock  */
++				*p = task_of(se);
++				get_task_struct(*p);
++
++				*target = rq;
++			}
++
++			raw_spin_unlock_irqrestore(&rq->lock, flags);
++
++			if (selected) {
++				/* To put task out of rq lock */
++				if (backup_task)
++					put_task_struct(backup_task);
++				return;
++			}
++#endif
++
++		}
++
++		if (list_is_last(pos, &perf_order_domains))
++			break;
++	}
++
++	if (backup_task) {
++		*p = backup_task;
++		*target = cpu_rq(backup_cpu);
++		return;
++	}
++}
++
++/*
++ * rq: src rq
++ */
++static int
++migrate_runnable_task(struct task_struct *p, int dst_cpu,
++					struct rq *rq)
++{
++	struct rq_flags rf;
++	int moved = 0;
++	int src_cpu = cpu_of(rq);
++
++	if (!raw_spin_trylock(&p->pi_lock))
++		return moved;
++
++	rq_lock(rq, &rf);
++
++	/* Are both target and busiest cpu online */
++	if (!cpu_online(src_cpu) || !cpu_online(dst_cpu))
++		goto out_unlock;
++
++	/* Task has migrated meanwhile, abort forced migration */
++	/* can't migrate running task */
++	if (task_running(rq, p))
++		goto out_unlock;
++
++	/*
++	 * If task_rq(p) != rq, it cannot be migrated here, because we're
++	 * holding rq->lock, if p->on_rq == 0 it cannot get enqueued because
++	 * we're holding p->pi_lock.
++	 */
++	if (task_rq(p) == rq) {
++		if (task_on_rq_queued(p)) {
++			rq = __migrate_task(rq, &rf, p, dst_cpu);
++			moved = 1;
++		}
++	}
++
++out_unlock:
++	rq_unlock(rq, &rf);
++	raw_spin_unlock(&p->pi_lock);
++
++	return moved;
++}
++
++static DEFINE_SPINLOCK(force_migration);
++
++unsigned int aggressive_idle_pull(int this_cpu)
++{
++	int moved = 0;
++	struct rq *src_rq = NULL;
++	struct task_struct *p = NULL;
++
++	if (!pod_is_ready())
++		return 0;
++
++	if (!spin_trylock(&force_migration))
++		return 0;
++
++	/*
++	 * aggressive idle balance for min_cap/idle_prefer
++	 */
++	if (cpu_is_slowest(this_cpu)) {
++		slowest_domain_idle_prefer_pull(this_cpu, &p, &src_rq);
++		if (p) {
++			trace_sched_migrate(p, this_cpu, cpu_of(src_rq),
++							MIGR_IDLE_BALANCE);
++			moved = migrate_runnable_task(p, this_cpu, src_rq);
++			if (moved)
++				goto done;
++		}
++	} else {
++		fastest_domain_idle_prefer_pull(this_cpu, &p, &src_rq);
++		if (p) {
++			trace_sched_migrate(p, this_cpu, cpu_of(src_rq),
++							MIGR_IDLE_BALANCE);
++			moved = migrate_runnable_task(p, this_cpu, src_rq);
++			if (moved)
++				goto done;
++
++			moved = migrate_running_task(this_cpu, p, src_rq);
++		}
++	}
++
++done:
++	spin_unlock(&force_migration);
++	if (p)
++		put_task_struct(p);
++
++	return moved;
++}
++
++#endif
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++DEFINE_PER_CPU(struct task_rotate_work, task_rotate_works);
++struct task_rotate_reset_uclamp_work task_rotate_reset_uclamp_works;
++bool big_task_rotation_enable;
++bool set_uclamp;
++
++unsigned int scale_to_percent(unsigned int value)
++{
++	WARN_ON(value > SCHED_CAPACITY_SCALE);
++
++	return (value * 100 / SCHED_CAPACITY_SCALE);
++}
++
++int is_reserved(int cpu)
++{
++	struct rq *rq = cpu_rq(cpu);
++
++	return (rq->active_balance != 0);
++}
++
++bool is_min_capacity_cpu(int cpu)
++{
++	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
++
++	if (rd->min_cap_orig_cpu < 0)
++		return false;
++
++	if (capacity_orig_of(cpu) == capacity_orig_of(rd->min_cap_orig_cpu))
++		return true;
++
++	return false;
++}
++
++bool is_max_capacity_cpu(int cpu)
++{
++	return capacity_orig_of(cpu) == SCHED_CAPACITY_SCALE;
++}
++
++static void task_rotate_work_func(struct work_struct *work)
++{
++	struct task_rotate_work *wr = container_of(work,
++				struct task_rotate_work, w);
++
++	int ret = -1;
++	struct rq *src_rq, *dst_rq;
++
++	ret = migrate_swap(wr->src_task, wr->dst_task,
++			task_cpu(wr->dst_task), task_cpu(wr->src_task));
++
++	if (ret == 0) {
++		update_eas_uclamp_min(EAS_UCLAMP_KIR_BIG_TASK, CGROUP_TA,
++				scale_to_percent(SCHED_CAPACITY_SCALE));
++		set_uclamp = true;
++		trace_sched_big_task_rotation(wr->src_cpu, wr->dst_cpu,
++						wr->src_task->pid,
++						wr->dst_task->pid,
++						true, set_uclamp);
++	}
++
++	put_task_struct(wr->src_task);
++	put_task_struct(wr->dst_task);
++
++	src_rq = cpu_rq(wr->src_cpu);
++	dst_rq = cpu_rq(wr->dst_cpu);
++
++	local_irq_disable();
++	double_rq_lock(src_rq, dst_rq);
++	src_rq->active_balance = 0;
++	dst_rq->active_balance = 0;
++	double_rq_unlock(src_rq, dst_rq);
++	local_irq_enable();
++}
++
++static void task_rotate_reset_uclamp_work_func(struct work_struct *work)
++{
++	update_eas_uclamp_min(EAS_UCLAMP_KIR_BIG_TASK, CGROUP_TA, 0);
++	set_uclamp = false;
++	trace_sched_big_task_rotation_reset(set_uclamp);
++}
++
++void task_rotate_work_init(void)
++{
++	int i;
++
++	for_each_possible_cpu(i) {
++		struct task_rotate_work *wr = &per_cpu(task_rotate_works, i);
++
++		INIT_WORK(&wr->w, task_rotate_work_func);
++	}
++
++	INIT_WORK(&task_rotate_reset_uclamp_works.w,
++			task_rotate_reset_uclamp_work_func);
++}
++#endif /* CONFIG_MTK_SCHED_BIG_TASK_MIGRATE */
++
++/**
++ *for isolation
++ */
++void init_cpu_isolated(const struct cpumask *src)
++{
++	cpumask_copy(&__cpu_isolated_mask, src);
++}
++
++DEFINE_MUTEX(sched_isolation_mutex);
++struct cpumask cpu_all_masks;
++/*
++ * Remove a task from the runqueue and pretend that it's migrating. This
++ * should prevent migrations for the detached task and disallow further
++ * changes to tsk_cpus_allowed.
++ */
++void
++iso_detach_one_task(struct task_struct *p, struct rq *rq,
++			struct list_head *tasks)
++{
++	lockdep_assert_held(&rq->lock);
++
++	p->on_rq = TASK_ON_RQ_MIGRATING;
++	deactivate_task(rq, p, 0);
++	list_add(&p->se.group_node, tasks);
++}
++
++void iso_attach_tasks(struct list_head *tasks, struct rq *rq)
++{
++	struct task_struct *p;
++
++	lockdep_assert_held(&rq->lock);
++
++	while (!list_empty(tasks)) {
++		p = list_first_entry(tasks, struct task_struct, se.group_node);
++		list_del_init(&p->se.group_node);
++
++		WARN_ON(task_rq(p) != rq);
++		activate_task(rq, p, 0);
++		p->on_rq = TASK_ON_RQ_QUEUED;
++	}
++}
++
++static inline bool iso_is_per_cpu_kthread(struct task_struct *p)
++{
++	if (!(p->flags & PF_KTHREAD))
++		return false;
++
++	if (p->nr_cpus_allowed != 1)
++		return false;
++
++	return true;
++}
++
++/*
++ * Per-CPU kthreads are allowed to run on !actie && online CPUs, see
++ * __set_cpus_allowed_ptr() and select_fallback_rq().
++ */
++static inline bool iso_is_cpu_allowed(struct task_struct *p, int cpu)
++{
++	if (!cpumask_test_cpu(cpu, &p->cpus_allowed))
++		return false;
++
++	if (iso_is_per_cpu_kthread(p))
++		return cpu_online(cpu);
++
++	return cpu_active(cpu);
++}
++
++int do_isolation_work_cpu_stop(void *data)
++{
++	unsigned int cpu = smp_processor_id();
++	struct rq *rq = cpu_rq(cpu);
++	struct rq_flags rf;
++
++	local_irq_disable();
++
++	sched_ttwu_pending();
++
++	rq_lock_irqsave(rq, &rf);
++
++	/*
++	 * Temporarily mark the rq as offline. This will allow us to
++	 * move tasks off the CPU.
++	 */
++	if (rq->rd) {
++		WARN_ON(!cpumask_test_cpu(cpu, rq->rd->span));
++		set_rq_offline(rq);
++	}
++
++
++	migrate_tasks(rq, &rf, false);
++
++
++	if (rq->rd)
++		set_rq_online(rq);
++
++	rq_unlock_irqrestore(rq, &rf);
++
++	/*
++	 * We might have been in tickless state. Clear NOHZ flags to avoid
++	 * us being kicked for helping out with balancing
++	 */
++	nohz_balance_clear_nohz_mask(cpu);
++
++	local_irq_enable();
++	return 0;
++}
++
++static void sched_update_group_capacities(int cpu)
++{
++	struct sched_domain *sd;
++
++	mutex_lock(&sched_domains_mutex);
++	rcu_read_lock();
++
++	for_each_domain(cpu, sd) {
++		int balance_cpu = group_balance_cpu(sd->groups);
++
++		iso_init_sched_groups_capacity(cpu, sd);
++		/*
++		 * Need to ensure this is also called with balancing
++		 * cpu.
++		 */
++		if (cpu != balance_cpu)
++			iso_init_sched_groups_capacity(balance_cpu, sd);
++	}
++
++	rcu_read_unlock();
++	mutex_unlock(&sched_domains_mutex);
++}
++
++static unsigned int cpu_isolation_vote[NR_CPUS];
++
++
++
++static inline void
++set_cpumask_isolated(unsigned int cpu, bool isolated)
++{
++	if (isolated)
++		cpumask_set_cpu(cpu, &__cpu_isolated_mask);
++	else
++		cpumask_clear_cpu(cpu, &__cpu_isolated_mask);
++}
++
++/*
++ * 1) CPU is isolated and cpu is offlined:
++ *	Unisolate the core.
++ * 2) CPU is not isolated and CPU is offlined:
++ *	No action taken.
++ * 3) CPU is offline and request to isolate
++ *	Request ignored.
++ * 4) CPU is offline and isolated:
++ *	Not a possible state.
++ * 5) CPU is online and request to isolate
++ *	Normal case: Isolate the CPU
++ * 6) CPU is not isolated and comes back online
++ *	Nothing to do
++ *
++ * Note: The client calling sched_isolate_cpu() is repsonsible for ONLY
++ * calling sched_deisolate_cpu() on a CPU that the client previously isolated.
++ * Client is also responsible for deisolating when a core goes offline
++ * (after CPU is marked offline).
++ */
++int _sched_isolate_cpu(int cpu)
++{
++	struct rq *rq = cpu_rq(cpu);
++	cpumask_t avail_cpus;
++	int ret_code = 0;
++	u64 start_time = 0;
++
++	if (trace_sched_isolate_enabled())
++		start_time = sched_clock();
++
++	cpu_maps_update_begin();
++
++	cpumask_andnot(&avail_cpus, cpu_online_mask, cpu_isolated_mask);
++
++	/* We cannot isolate ALL cpus in the system */
++	if (cpumask_weight(&avail_cpus) == 1) {
++		ret_code = -EINVAL;
++		goto out;
++	}
++
++	if (!cpu_online(cpu)) {
++		ret_code = -EINVAL;
++		goto out;
++	}
++
++	if (++cpu_isolation_vote[cpu] > 1)
++		goto out;
++
++	set_cpumask_isolated(cpu, true);
++	/*wait mcdi api*/
++	//mcdi_cpu_iso_mask(cpu_isolated_mask->bits[0]);
++	cpumask_clear_cpu(cpu, &avail_cpus);
++	/* Migrate timers */
++	/*wait hrtimer_quiesce_cpu api ready*/
++	//smp_call_function_any(&avail_cpus, hrtimer_quiesce_cpu, &cpu, 1);
++	//smp_call_function_any(&avail_cpus, timer_quiesce_cpu, &cpu, 1);
++
++	stop_cpus(cpumask_of(cpu), do_isolation_work_cpu_stop, 0);
++
++	iso_calc_load_migrate(rq);
++	update_max_interval();
++	sched_update_group_capacities(cpu);
++
++out:
++	cpu_maps_update_done();
++	trace_sched_isolate(cpu, cpumask_bits(cpu_isolated_mask)[0],
++			    start_time, 1);
++	printk_deferred("%s:cpu=%d, isolation_cpus=0x%lx\n",
++			__func__, cpu, cpu_isolated_mask->bits[0]);
++	return ret_code;
++}
++
++/*
++ * Note: The client calling sched_isolate_cpu() is repsonsible for ONLY
++ * calling sched_deisolate_cpu() on a CPU that the client previously isolated.
++ * Client is also responsible for deisolating when a core goes offline
++ * (after CPU is marked offline).
++ */
++int __sched_deisolate_cpu_unlocked(int cpu)
++{
++	int ret_code = 0;
++	u64 start_time = 0;
++
++	if (trace_sched_isolate_enabled())
++		start_time = sched_clock();
++
++	if (!cpu_isolation_vote[cpu]) {
++		ret_code = -EINVAL;
++		goto out;
++	}
++
++	if (--cpu_isolation_vote[cpu])
++		goto out;
++
++	set_cpumask_isolated(cpu, false);
++
++	/*wait mcdi api*/
++	//mcdi_cpu_iso_mask(cpu_isolated_mask->bits[0]);
++
++	update_max_interval();
++	sched_update_group_capacities(cpu);
++
++	if (cpu_online(cpu)) {
++		/* Kick CPU to immediately do load balancing */
++		if ((atomic_fetch_or(NOHZ_BALANCE_KICK, nohz_flags(cpu)) &
++			NOHZ_BALANCE_KICK) != NOHZ_BALANCE_KICK)
++			smp_send_reschedule(cpu);
++	}
++
++out:
++	trace_sched_isolate(cpu, cpumask_bits(cpu_isolated_mask)[0],
++			    start_time, 0);
++
++	printk_deferred("%s:cpu=%d, isolation_cpus=0x%lx\n",
++			__func__, cpu, cpu_isolated_mask->bits[0]);
++	return ret_code;
++}
++
++int _sched_deisolate_cpu(int cpu)
++{
++	int ret_code;
++
++	cpu_maps_update_begin();
++	ret_code = __sched_deisolate_cpu_unlocked(cpu);
++	cpu_maps_update_done();
++	return ret_code;
++}
++
++/*called when sched_init for get all cpu masks*/
++void iso_cpumask_init(void)
++{
++	cpumask_copy(&cpu_all_masks, cpu_possible_mask);
++}
+diff --git a/kernel/sched/extension/eas_plus.h b/kernel/sched/extension/eas_plus.h
+index a4014d3..3238525 100644
+--- a/kernel/sched/extension/eas_plus.h
++++ b/kernel/sched/extension/eas_plus.h
+@@ -11,7 +11,32 @@
+ #include <linux/cpumask.h>
+ #include <linux/list_sort.h>
+ 
++#define LB_POLICY_SHIFT 16
++#define LB_CPU_MASK ((1 << LB_POLICY_SHIFT) - 1)
++
++#define LB_PREV          (0x0  << LB_POLICY_SHIFT)
++#define LB_EAS           (0x1  << LB_POLICY_SHIFT)
++#define LB_WAKE_AFFINE   (0x2  << LB_POLICY_SHIFT)
++#define LB_IDLEST        (0x4  << LB_POLICY_SHIFT)
++#define LB_IDLE_SIBLING  (0x8  << LB_POLICY_SHIFT)
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++#define LB_CPU_PREFER   (0x10  << LB_POLICY_SHIFT)
++#endif
++
+ #ifdef CONFIG_MTK_SCHED_EXTENSION
++
++#define MIGR_IDLE_BALANCE      1
++#define MIGR_IDLE_RUNNING      2
++#define MIGR_ROTATION          3
++DECLARE_PER_CPU(struct task_struct*, migrate_task);
++
++struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
++				struct task_struct *p, int dest_cpu);
++int active_load_balance_cpu_stop(void *data);
++unsigned int aggressive_idle_pull(int this_cpu);
++int migrate_running_task(int this_cpu, struct task_struct *p,
++				struct rq *target);
++
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+ struct perf_order_domain {
+ 	struct cpumask cpus;
+@@ -45,6 +70,112 @@ unsigned int cpu_is_slowest(int cpu);
+ bool is_intra_domain(int prev, int target);
+ #endif
+ 
++#ifdef CONFIG_MTK_IDLE_BALANCE_ENHANCEMENT
++#define MIGR_IDLE_BALANCE      1
++#define MIGR_IDLE_RUNNING      2
++
++struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
++					struct task_struct *p, int dest_cpu);
++int active_load_balance_cpu_stop(void *data);
++unsigned int aggressive_idle_pull(int this_cpu);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++#define SCHED_PREFER_NONE   0
++#define SCHED_PREFER_BIG    1
++#define SCHED_PREFER_LITTLE 2
++#define SCHED_PREFER_END    3
++
++int task_prefer_fit(struct task_struct *p, int cpu);
++int select_task_prefer_cpu(struct task_struct *p, int new_cpu);
++void select_task_prefer_cpu_fair(struct task_struct *p, int *result);
++int cpu_prefer(struct task_struct *task);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++#include "../../drivers/misc/mediatek/include/mt-plat/eas_ctrl.h"
++#define TASK_ROTATION_THRESHOLD_NS      6000000
++#define HEAVY_TASK_NUM  4
++
++struct task_rotate_work {
++	struct work_struct w;
++	struct task_struct *src_task;
++	struct task_struct *dst_task;
++	int src_cpu;
++	int dst_cpu;
++};
++
++struct task_rotate_reset_uclamp_work {
++	struct work_struct w;
++};
++
++DECLARE_PER_CPU(struct task_rotate_work, task_rotate_works);
++extern bool big_task_rotation_enable;
++extern void task_rotate_work_init(void);
++extern void check_for_migration(struct task_struct *p);
++extern int is_reserved(int cpu);
++extern bool is_min_capacity_cpu(int cpu);
++extern bool is_max_capacity_cpu(int cpu);
++extern struct task_rotate_reset_uclamp_work task_rotate_reset_uclamp_works;
++extern bool set_uclamp;
++#endif
++
++/**
++ *for isolation
++ */
++extern struct cpumask cpu_all_masks;
++
++#define tsk_cpus_allowed(tsk) (&(tsk)->cpus_allowed)
++
++static inline struct cpumask *sched_group_cpus(struct sched_group *sg)
++{
++	return to_cpumask(sg->cpumask);
++}
++
++static inline struct cpumask *sched_group_mask(struct sched_group *sg)
++{
++	return to_cpumask(sg->sgc->cpumask);
++}
++
++void
++iso_detach_one_task(struct task_struct *p, struct rq *rq,
++				struct list_head *tasks);
++void iso_attach_tasks(struct list_head *tasks, struct rq *rq);
++void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf,
++			bool migrate_pinned_tasks);
++void iso_init_sched_groups_capacity(int cpu, struct sched_domain *sd);
++void iso_calc_load_migrate(struct rq *rq);
++void nohz_balance_clear_nohz_mask(int cpu);
++int __sched_deisolate_cpu_unlocked(int cpu);
++int _sched_isolate_cpu(int cpu);
++int _sched_deisolate_cpu(int cpu);
++/*
++ * for sched_boost
++ */
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++int task_cs_cpu_perfer(struct task_struct *task);
++#endif
+ #endif /* CONFIG_MTK_SCHED_EXTENSION */
+ 
+ #endif
++
++/* sched:  add for print aee log */
++#if defined(CONFIG_SMP) && defined(CONFIG_MTK_SCHED_EXTENSION)
++static inline int rq_cpu(const struct rq *rq) { return rq->cpu; }
++#else
++static inline int rq_cpu(const struct rq *rq) { return 0; }
++#endif
++
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++extern unsigned int capacity_margin;
++static inline unsigned long map_util_freq_with_margin(
++					unsigned long util,
++					unsigned long freq,
++					unsigned long cap)
++{
++	freq = freq * util / cap;
++	freq = freq / SCHED_CAPACITY_SCALE * capacity_margin;
++	return freq;
++}
++#endif
++extern unsigned long capacity_spare_without(int cpu, struct task_struct *p);
+diff --git a/kernel/sched/extension/tuning.c b/kernel/sched/extension/tuning.c
+new file mode 100644
+index 0000000..3ea0c8c
+--- /dev/null
++++ b/kernel/sched/extension/tuning.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++ */
++
++#include <linux/err.h>
++#include <linux/rcupdate.h>
++#include "tuning.h"
++
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++int sched_set_cpuprefer(pid_t pid, unsigned int prefer_type)
++{
++	struct task_struct *p;
++	unsigned long flags;
++	int retval = 0;
++
++	if (!valid_cpu_prefer(prefer_type) || pid < 0)
++		return -EINVAL;
++
++	rcu_read_lock();
++	p = find_task_by_vpid(pid);
++	if (p != NULL) {
++		raw_spin_lock_irqsave(&p->pi_lock, flags);
++		p->cpu_prefer = prefer_type;
++		raw_spin_unlock_irqrestore(&p->pi_lock, flags);
++		trace_sched_set_cpuprefer(p);
++	} else {
++		retval = -ESRCH;
++	}
++	rcu_read_unlock();
++
++	return retval;
++}
++EXPORT_SYMBOL(sched_set_cpuprefer);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++void set_sched_rotation_enable(bool enable)
++{
++	big_task_rotation_enable = enable;
++}
++EXPORT_SYMBOL(set_sched_rotation_enable);
++#endif /* CONFIG_MTK_SCHED_BIG_TASK_MIGRATE */
++
++#if defined(CONFIG_CPUSETS) && defined(CONFIG_MTK_SCHED_CPU_PREFER)
++enum {
++	SCHED_NO_BOOST = 0,
++	SCHED_ALL_BOOST,
++};
++
++/*global variable for recording customer's setting type*/
++static int sched_boost_type = SCHED_NO_BOOST;
++
++int get_task_group_path(struct task_group *tg, char *buf, size_t buf_len)
++{
++	return cgroup_path(tg->css.cgroup, buf, buf_len);
++}
++
++/*
++ * set sched boost type
++ * @type: reference sched boost type
++ * @return :success current type,else return -1
++ */
++int set_sched_boost_type(int type)
++{
++	if (type < SCHED_NO_BOOST || type > SCHED_ALL_BOOST) {
++		pr_info("Sched boost type should between %d-%d but your valuse is %d\n",
++		       SCHED_NO_BOOST, SCHED_ALL_BOOST, type);
++		return -1;
++	}
++
++	sched_boost_type = type;
++
++	return sched_boost_type;
++}
++EXPORT_SYMBOL(set_sched_boost_type);
++
++int get_sched_boost_type(void)
++{
++	return sched_boost_type;
++}
++EXPORT_SYMBOL(get_sched_boost_type);
++
++/*
++ * get orig cpu prefer of task
++ */
++inline int task_orig_cpu_prefer(struct task_struct *task)
++{
++	return task->cpu_prefer;
++}
++/*
++ * modify task's boost type
++ * first priority is SCHED_ALL_BOOST.
++ * priority: task < group < all_boost
++ */
++int cpu_prefer(struct task_struct *task)
++{
++	int cpu_prefer = task_orig_cpu_prefer(task);
++	int cs_prefer = task_cs_cpu_perfer(task);
++
++	/*
++	 * If the individual task does not have a set
++	 * cpu prefer then use the cpusets prefer instead.
++	 */
++	if (!valid_cpu_prefer(cpu_prefer))
++		cpu_prefer = cs_prefer;
++
++	/*
++	 * If the task is boosted, let the scheduler
++	 * choose the appropriate CPU for the task.
++	 */
++	if (uclamp_boosted(task))
++		cpu_prefer = SCHED_PREFER_NONE;
++
++	switch (sched_boost_type) {
++	case SCHED_ALL_BOOST:
++		cpu_prefer = SCHED_PREFER_BIG;
++		break;
++	}
++
++	return cpu_prefer;
++}
++EXPORT_SYMBOL(cpu_prefer);
++
++#else
++
++int set_sched_boost_type(int type)
++{
++	return -1;
++}
++EXPORT_SYMBOL(set_sched_boost_type);
++
++int get_sched_boost_type(void)
++{
++	return 0;
++}
++EXPORT_SYMBOL(get_sched_boost_type);
++
++#if defined(CONFIG_MTK_SCHED_CPU_PREFER)
++
++/*check task's boost type*/
++inline int cpu_prefer(struct task_struct *task)
++{
++	return uclamp_boosted(task) ? SCHED_PREFER_NONE : task->cpu_prefer;
++}
++#else
++/*check task's boost type*/
++inline int cpu_prefer(struct task_struct *task)
++{
++	return 0;
++}
++#endif
++EXPORT_SYMBOL(cpu_prefer);
++#endif
++
++void set_capacity_margin(unsigned int margin)
++{
++	if (margin >= SCHED_CAPACITY_SCALE)
++		capacity_margin = margin;
++}
++EXPORT_SYMBOL(set_capacity_margin);
++
++unsigned int get_capacity_margin(void)
++{
++	return capacity_margin;
++}
++EXPORT_SYMBOL(get_capacity_margin);
+diff --git a/kernel/sched/extension/tuning.h b/kernel/sched/extension/tuning.h
+new file mode 100644
+index 0000000..ac2e9a5
+--- /dev/null
++++ b/kernel/sched/extension/tuning.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++ */
++
++#ifndef _EXTENSION_TUNING_H
++#define _EXTENSION_TUNING_H
++
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++
++#include <linux/types.h>
++#include <linux/cgroup.h>
++#include <linux/sched.h>
++#include <trace/events/sched.h>
++#include <linux/cpumask.h>
++#include "sched.h"
++#ifdef CONFIG_UCLAMP_TASK
++extern struct mutex uclamp_mutex;
++struct task_struct *find_task_by_vpid(pid_t vnr);
++void uclamp_group_get(struct task_struct *p,
++			     struct cgroup_subsys_state *css,
++			     struct uclamp_se *uc_se,
++			     unsigned int clamp_id, unsigned int clamp_value);
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_SCHED_TUNE)
++int schedtune_css_uclamp(int idx, unsigned int clamp_id,
++		struct cgroup_subsys_state **css, struct uclamp_se **uc_se);
++void cpu_util_update(struct cgroup_subsys_state *css,
++		unsigned int clamp_id, unsigned int group_id,
++		unsigned int value);
++#endif
++#endif
++
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++extern int valid_cpu_prefer(int task_prefer);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++extern bool big_task_rotation_enable;
++#endif
++
++#endif /* CONFIG_MTK_SCHED_EXTENSION */
++
++#endif
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 88d630f..4c8185a 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -23,9 +23,6 @@
+  *
+  *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
+  *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
+- *
+- *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
+- *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
+  */
+ #include "sched.h"
+ 
+@@ -126,6 +123,17 @@ unsigned int normalized_sysctl_sched_wakeup_granularity	= 5000000UL;
+ 
+ const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
+ 
++/*
++ * Remove and clamp on negative, from a local variable.
++ *
++ * A variant of sub_positive(), which does not use explicit load-store
++ * and is thus optimized for local variable updates.
++ */
++#define lsub_positive(_ptr, _val) do {				\
++	typeof(_ptr) ptr = (_ptr);				\
++	*ptr -= min_t(typeof(*ptr), *ptr, _val);		\
++} while (0)
++
+ #ifdef CONFIG_SCHED_BORE
+ uint __read_mostly sched_bore                   = 1;
+ uint __read_mostly sched_burst_smoothness_long  = 1;
+@@ -362,7 +370,6 @@ const struct sched_class fair_sched_class;
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ static inline struct task_struct *task_of(struct sched_entity *se)
+ {
+-	SCHED_WARN_ON(!entity_is_task(se));
+ 	return container_of(se, struct task_struct, se);
+ }
+ 
+@@ -757,6 +764,7 @@ static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
+ 		delta = __calc_delta(delta, NICE_0_LOAD, &se->load);
+ 	return delta;
+ }
++
+ /*
+  * The idea is to set a period in which each task runs once.
+  *
+@@ -944,7 +952,6 @@ static void update_curr(struct cfs_rq *cfs_rq)
+ 	curr->sum_exec_runtime += delta_exec;
+ 	schedstat_add(cfs_rq->exec_clock, delta_exec);
+ 
+-
+ #ifdef CONFIG_SCHED_BORE
+ 	curr->burst_time += delta_exec;
+ 	update_burst_penalty(curr);
+@@ -952,7 +959,6 @@ static void update_curr(struct cfs_rq *cfs_rq)
+ #else // !CONFIG_SCHED_BORE
+ 	curr->vruntime += calc_delta_fair(delta_exec, curr);
+ #endif // CONFIG_SCHED_BORE
+-
+ 	update_min_vruntime(cfs_rq);
+ 
+ 	if (entity_is_task(curr)) {
+@@ -3717,8 +3723,18 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
+ 	 * Track task load average for carrying it to new CPU after migrated, and
+ 	 * track group sched_entity load average for task_h_load calc in migration
+ 	 */
+-	if (se->avg.last_update_time && !(flags & SKIP_AGE_LOAD))
++	if (se->avg.last_update_time && !(flags & SKIP_AGE_LOAD)) {
++#ifdef CONFIG_MTK_CORE_CTL
++		if (entity_is_task(se) && se->on_rq)
++			inc_nr_heavy_running(0, task_of(se), -1, false);
++#endif
+ 		__update_load_avg_se(now, cfs_rq, se);
++#ifdef CONFIG_MTK_CORE_CTL
++		if (entity_is_task(se) && se->on_rq)
++			inc_nr_heavy_running(1, task_of(se), 1, false);
++#endif
++
++	}
+ 
+ 	decayed  = update_cfs_rq_load_avg(now, cfs_rq);
+ 	decayed |= propagate_entity_load_avg(se);
+@@ -5441,6 +5457,7 @@ static inline void update_overutilized_status(struct rq *rq)
+ 		trace_sched_overutilized(1);
+ 	}
+ }
++
+ #else
+ static inline void update_overutilized_status(struct rq *rq) { }
+ #endif
+@@ -5522,6 +5539,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	}
+ 
+ 	if (!se) {
++#ifdef CONFIG_MTK_CORE_CTL
++		inc_nr_heavy_running(2, p, 1, false);
++#endif
+ 		add_nr_running(rq, 1);
+ 		/*
+ 		 * Since new tasks are assigned an initial util_avg equal to
+@@ -5632,8 +5652,12 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 		update_cfs_group(se);
+ 	}
+ 
+-	if (!se)
++	if (!se) {
++#ifdef CONFIG_MTK_CORE_CTL
++		inc_nr_heavy_running(3, p, -1, false);
++#endif
+ 		sub_nr_running(rq, 1);
++	}
+ 
+ 	util_est_dequeue(&rq->cfs, p, task_sleep);
+ 	hrtick_update(rq);
+@@ -6186,9 +6210,14 @@ schedtune_cpu_margin_with(unsigned long util, int cpu, struct task_struct *p)
+ 
+ #endif /* CONFIG_SCHED_TUNE */
+ 
++void get_task_util(struct task_struct *p, unsigned long *util)
++{
++	*util = task_util(p);
++}
++
+ static unsigned long cpu_util_without(int cpu, struct task_struct *p);
+ 
+-static unsigned long capacity_spare_without(int cpu, struct task_struct *p)
++unsigned long capacity_spare_without(int cpu, struct task_struct *p)
+ {
+ 	return max_t(long, capacity_of(cpu) - cpu_util_without(cpu, p), 0);
+ }
+@@ -6387,6 +6416,9 @@ find_idlest_group_cpu(struct sched_group *group, struct task_struct *p, int this
+ 		if (available_idle_cpu(i)) {
+ 			struct rq *rq = cpu_rq(i);
+ 			struct cpuidle_state *idle = idle_get_state(rq);
++
++			if (cpu_isolated(i))
++				continue;
+ 			if (idle && idle->exit_latency < min_exit_latency) {
+ 				/*
+ 				 * We give priority to a CPU whose idle state
+@@ -6458,7 +6490,6 @@ static inline int find_idlest_cpu(struct sched_domain *sd, struct task_struct *p
+ 			sd = sd->child;
+ 			continue;
+ 		}
+-
+ 		if (idle_cpu(new_cpu))
+ 			break;
+ 
+@@ -6709,6 +6740,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+ 	return target;
+ }
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
+ /*
+  * @p: the task want to be located at.
+  *
+@@ -6736,7 +6768,7 @@ int find_best_idle_cpu(struct task_struct *p, bool prefer_idle)
+ 		for_each_cpu(i, &domain->possible_cpus) {
+ 
+ 			/* tsk with prefer idle to find bigger idle cpu */
+-			if (!cpu_online(i) || 
++			if (!cpu_online(i) || cpu_isolated(i) ||
+ 					!cpumask_test_cpu(i, tsk_cpus_allow))
+ 				continue;
+ 
+@@ -6762,6 +6794,7 @@ find_idle_cpu:
+ 
+ 	return best_idle_cpu;
+ }
++#endif /* CONFIG_MTK_SCHED_EXTENSION */
+ 
+ #ifdef CONFIG_ARM64
+ static void arch_get_cluster_cpus(struct cpumask *cpus, int cluster_id)
+@@ -6791,7 +6824,7 @@ static void arch_get_cluster_cpus(struct cpumask *cpus, int socket_id)
+ }
+ #endif
+ 
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
+ /* To find a CPU with max spare capacity in the same cluster with target */
+ static
+ int select_max_spare_capacity(struct task_struct *p, int target)
+@@ -6808,7 +6841,7 @@ int select_max_spare_capacity(struct task_struct *p, int target)
+ 	/* If the prevous cpu is cache affine and idle, choose it first. */
+ 	if (cpu != target &&
+ 		cpus_share_cache(cpu, target) &&
+-		idle_cpu(cpu))
++		idle_cpu(cpu) && !cpu_isolated(cpu))
+ 		return cpu;
+ 
+ 	arch_get_cluster_cpus(&cls_cpus, cid);
+@@ -6821,6 +6854,9 @@ int select_max_spare_capacity(struct task_struct *p, int target)
+ 		if (!cpu_online(cpu))
+ 			continue;
+ 
++		if (cpu_isolated(cpu))
++			continue;
++
+ #ifdef CONFIG_MTK_SCHED_INTEROP
+ 		if (cpu_rq(cpu)->rt.rt_nr_running &&
+ 			likely(!is_rt_throttle(cpu)))
+@@ -6850,16 +6886,14 @@ int select_max_spare_capacity(struct task_struct *p, int target)
+ 	else
+ 		return task_cpu(p);
+ }
++#endif /* CONFIG_MTK_SCHED_EXTENSION */
+ 
+ static int
+ ___select_idle_sibling(struct task_struct *p, int prev_cpu, int new_cpu)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
+ 	if (sched_feat(SCHED_MTK_EAS)) {
+-#ifdef CONFIG_SCHED_TUNE
+-		bool prefer_idle = uclamp_latency_sensitive(p) > 0;
+-#else
+-		bool prefer_idle = true;
+-#endif
++		bool prefer_idle = uclamp_latency_sensitive(p);
+ 		int idle_cpu;
+ 
+ 		idle_cpu = find_best_idle_cpu(p, prefer_idle);
+@@ -6869,7 +6903,9 @@ ___select_idle_sibling(struct task_struct *p, int prev_cpu, int new_cpu)
+ 			new_cpu = select_max_spare_capacity(p, new_cpu);
+ 	} else
+ 		new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
+-
++#else /* CONFIG_MTK_SCHED_EXTENSION */
++	new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
++#endif /* CONFIG_MTK_SCHED_EXTENSION */
+ 	return new_cpu;
+ }
+ 
+@@ -7074,6 +7110,9 @@ static void find_best_target(struct sched_domain *sd, cpumask_t *cpus,
+ 			if (!cpu_online(i))
+ 				continue;
+ 
++			if (cpu_isolated(i))
++				continue;
++
+ #ifdef CONFIG_MTK_SCHED_INTEROP
+ 			if (cpu_rq(i)->rt.rt_nr_running &&
+ 				likely(!is_rt_throttle(i)))
+@@ -7377,7 +7416,6 @@ static unsigned long mtk_cpu_util_next(int cpu, struct task_struct *p, int dst_c
+ 	unsigned long util_est, util = READ_ONCE(cfs_rq->avg.util_avg);
+ 
+ 	*util_energy = util;
+-
+ 	/*
+ 	 * If @p migrates from @cpu to another, remove its contribution. Or,
+ 	 * if @p migrates from another CPU to @cpu, add its contribution. In
+@@ -7541,11 +7579,13 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
+ 		struct perf_domain *pd, struct task_struct *p, int prev_cpu)
+ {
+ 	int highest_spare_cap_cpu = prev_cpu, best_idle_cpu = -1;
+-	unsigned long spare_cap, max_spare_cap, util, cpu_cap;
++	unsigned long util, cpu_cap;
+ 	bool prefer_idle = uclamp_latency_sensitive(p);
+ 	bool boosted = uclamp_boosted(p);
++	long idle_max_spare_cap = LONG_MIN, spare_cap, max_spare_cap;
++	int idle_max_spare_cap_cpu = -1;
+ 	unsigned long target_cap = boosted ? 0 : ULONG_MAX;
+-	unsigned long highest_spare_cap = 0;
++	long highest_spare_cap = LONG_MIN;
+ 	unsigned int min_exit_lat = UINT_MAX;
+ 	int cpu, max_spare_cap_cpu;
+ 	struct cpuidle_state *idle;
+@@ -7557,6 +7597,8 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
+ 		for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
+ 			if (!cpumask_test_cpu(cpu, &p->cpus_allowed))
+ 				continue;
++			if (cpu_isolated(cpu))
++				continue;
+ #ifdef CONFIG_MTK_SCHED_INTEROP
+ 			if (cpu_rq(cpu)->rt.rt_nr_running &&
+ 				likely(!is_rt_throttle(cpu)))
+@@ -7565,7 +7607,25 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
+ 
+ 			util = cpu_util_next(cpu, p, cpu);
+ 			cpu_cap = capacity_of(cpu);
+-			spare_cap = cpu_cap - util;
++			spare_cap = cpu_cap;
++			lsub_positive(&spare_cap, util);
++
++			if (spare_cap > highest_spare_cap) {
++				highest_spare_cap = spare_cap;
++				highest_spare_cap_cpu = cpu;
++			}
++
++			/*
++			 * if there is no best idle cpu, then select max spare cap
++			 * and idle cpu for latency_sensitive task to avoid runnable.
++			 * Because this is just a backup option, we do not take care
++			 * of exit latency.
++			 */
++			if (prefer_idle && idle_cpu(cpu) &&
++					spare_cap > idle_max_spare_cap) {
++				idle_max_spare_cap = spare_cap;
++				idle_max_spare_cap_cpu = cpu;
++			}
+ 
+ 			/*
+ 			 * Skip CPUs that cannot satisfy the capacity request.
+@@ -7592,10 +7652,6 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
+ 
+ 			if (idle_cpu(cpu)) {
+ 				cpu_cap = capacity_orig_of(cpu);
+-				if (boosted && cpu_cap < target_cap)
+-					continue;
+-				if (!boosted && cpu_cap > target_cap)
+-					continue;
+ 
+ 				idle = idle_get_state(cpu_rq(cpu));
+ 				if (idle && idle->exit_latency > min_exit_lat &&
+@@ -7606,23 +7662,25 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
+ 					min_exit_lat = idle->exit_latency;
+ 				target_cap = cpu_cap;
+ 				best_idle_cpu = cpu;
+-			} else if (spare_cap > highest_spare_cap) {
+-				highest_spare_cap = spare_cap;
+-				highest_spare_cap_cpu = cpu;
+ 			}
+ 		}
+ 
+ 		if (!prefer_idle && max_spare_cap_cpu >= 0)
+ 			cpumask_set_cpu(max_spare_cap_cpu, cpus);
++
++		if (prefer_idle && best_idle_cpu >= 0)
++			cpumask_set_cpu(best_idle_cpu, cpus);
+ 	}
+ 
+ 	if (!prefer_idle)
+ 		return;
+ 
+-	if (best_idle_cpu >= 0)
+-		cpumask_set_cpu(best_idle_cpu, cpus);
+-	else
+-		cpumask_set_cpu(highest_spare_cap_cpu, cpus);
++	if (cpumask_empty(cpus)) {
++		if (idle_max_spare_cap_cpu >= 0)
++			cpumask_set_cpu(idle_max_spare_cap_cpu, cpus);
++		else
++			cpumask_set_cpu(highest_spare_cap_cpu, cpus);
++	}
+ }
+ 
+ static DEFINE_PER_CPU(cpumask_t, energy_cpus);
+@@ -7679,7 +7737,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
+ 
+ 	if (sysctl_sched_sync_hint_enable && sync) {
+ 		cpu = smp_processor_id();
+-		if (cpumask_test_cpu(cpu, &p->cpus_allowed))
++		if (cpumask_test_cpu(cpu, &p->cpus_allowed) &&
++			!cpu_isolated(cpu))
+ 			return cpu;
+ 	}
+ 
+@@ -7718,11 +7777,13 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
+ 
+ 	/* If there is only one sensible candidate, select it now. */
+ 	cpu = cpumask_first(candidates);
+-	if (weight == 1 && ((uclamp_latency_sensitive(p) && idle_cpu(cpu)) ||
+-			    (cpu == prev_cpu))) {
+-		best_energy_cpu = cpu;
+-		goto unlock;
+-	}
++	if (!cpu_isolated(cpu))
++		if (weight == 1 && ((uclamp_latency_sensitive(p)
++				&& idle_cpu(cpu)) ||
++				(cpu == prev_cpu))) {
++			best_energy_cpu = cpu;
++			goto unlock;
++		}
+ 
+ 	best_energy_cpu = prev_cpu;
+ 	if (cpumask_test_cpu(prev_cpu, &p->cpus_allowed))
+@@ -7735,6 +7796,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
+ 		if (cpu == prev_cpu)
+ 			continue;
+ 
++		if (cpu_isolated(cpu))
++			continue;
++
+ 		cur_energy = compute_energy(p, cpu, pd);
+ 		if (cur_energy <= best_energy) {
+ 			int best_cpu_cap = capacity_orig_of(best_energy_cpu);
+@@ -7803,8 +7867,9 @@ fail:
+  * preempt must be disabled.
+  */
+ static int
+-select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag, int wake_flags,
+-		    int sibling_count_hint)
++SELECT_TASK_RQ_FAIR(struct task_struct *p, int prev_cpu, int sd_flag,
++		int wake_flags, int sibling_count_hint)
++
+ {
+ 	struct sched_domain *tmp, *sd = NULL;
+ 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
+@@ -7812,6 +7877,7 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag, int wake_f
+ 	int new_cpu = prev_cpu;
+ 	int want_affine = 0;
+ 	int sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
++	int select_reason = LB_PREV;
+ 
+ 	if (sd_flag & SD_BALANCE_WAKE) {
+ 		record_wakee(p);
+@@ -7822,11 +7888,12 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag, int wake_f
+ 
+ 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync);
+ 			if (new_cpu >= 0)
+-				return new_cpu;
++				return LB_EAS | new_cpu;
++
+ 			new_cpu = prev_cpu;
+ 		}
+ 
+-		want_affine = !READ_ONCE(rd->overutilized) && !wake_wide(p, sibling_count_hint) &&
++		want_affine =!READ_ONCE(rd->overutilized) && !wake_wide(p, sibling_count_hint) &&
+ 			      !wake_cap(p, cpu, prev_cpu) &&
+ 			      cpumask_test_cpu(cpu, &p->cpus_allowed);
+ 	}
+@@ -7843,9 +7910,10 @@ sd_loop:
+ 		 */
+ 		if (want_affine && (tmp->flags & SD_WAKE_AFFINE) &&
+ 		    cpumask_test_cpu(prev_cpu, sched_domain_span(tmp))) {
+-			if (cpu != prev_cpu)
++			if (cpu != prev_cpu) {
+ 				new_cpu = wake_affine(tmp, p, cpu, prev_cpu, sync);
+-
++				select_reason = LB_WAKE_AFFINE;
++			}
+ 			sd = NULL; /* Prefer wake_affine over balance flags */
+ 			break;
+ 		}
+@@ -7860,17 +7928,41 @@ sd_loop:
+ 		/* Slow path */
+ 		//new_cpu = find_idlest_cpu(sd, p, cpu, prev_cpu, sd_flag);
+ 		new_cpu = ___select_idle_sibling(p, prev_cpu, new_cpu);
++		select_reason = LB_IDLEST;
+ 	} else if (sd_flag & SD_BALANCE_WAKE) { /* XXX always ? */
+ 		/* Fast path */
+ 		new_cpu = ___select_idle_sibling(p, prev_cpu, new_cpu);
+ 		//new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
++		select_reason = LB_IDLE_SIBLING;
+ 
+ 		if (want_affine)
+ 			current->recent_used_cpu = cpu;
+ 	}
+ 	rcu_read_unlock();
+ 
+-	return new_cpu;
++	return select_reason | new_cpu;
++}
++
++static inline int
++select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag,
++	int wake_flags, int sibling_count_hint)
++{
++	int result = 0;
++	int cpu;
++
++	result = SELECT_TASK_RQ_FAIR(p, prev_cpu, sd_flag, wake_flags,
++		sibling_count_hint);
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++	select_task_prefer_cpu_fair(p, &result);
++#endif
++	cpu = (result & LB_CPU_MASK);
++
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	trace_sched_select_task_rq(p, result, prev_cpu, cpu,
++		task_util_est(p), uclamp_task_util(p),
++		uclamp_latency_sensitive(p), wake_flags);
++#endif
++	return cpu;
+ }
+ 
+ static void detach_entity_cfs_rq(struct sched_entity *se);
+@@ -8282,24 +8374,38 @@ static void yield_task_fair(struct rq *rq)
+ 	clear_buddies(cfs_rq, se);
+ #endif // CONFIG_SCHED_BORE
+ 
++#ifdef CONFIG_SCHED_BORE
+ 	update_rq_clock(rq);
+ 	/*
+ 	 * Update run-time statistics of the 'current'.
+ 	 */
+ 	update_curr(cfs_rq);
+-#ifdef CONFIG_SCHED_BORE
+ 	restart_burst(se);
+ 	if (unlikely(rq->nr_running == 1))
+ 		return;
+ 
+-	clear_buddies(cfs_rq, se);
+-#endif // CONFIG_SCHED_BORE
++clear_buddies(cfs_rq, se);
+ 	/*
+ 	 * Tell update_rq_clock() that we've just updated,
+ 	 * so we don't do microscopic update in schedule()
+ 	 * and double the fastpath cost.
+ 	 */
+ 	rq_clock_skip_update(rq);
++#else // !CONFIG_SCHED_BORE
++	if (curr->policy != SCHED_BATCH) {
++		update_rq_clock(rq);
++		/*
++		 * Update run-time statistics of the 'current'.
++		 */
++		update_curr(cfs_rq);
++		/*
++		 * Tell update_rq_clock() that we've just updated,
++		 * so we don't do microscopic update in schedule()
++		 * and double the fastpath cost.
++		 */
++		rq_clock_skip_update(rq);
++	}
++#endif // CONFIG_SCHED_BORE
+ 
+ 	set_skip_buddy(se);
+ }
+@@ -8685,11 +8791,29 @@ static struct task_struct *detach_one_task(struct lb_env *env)
+ 
+ 	list_for_each_entry_reverse(p,
+ 			&env->src_rq->cfs_tasks, se.group_node) {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		int src_cpu = cpu_of(env->src_rq);
++		struct task_struct *pm;
++
++		pm = per_cpu(migrate_task, src_cpu);
++		if (pm) {
++			if (p != pm)
++				continue;
++
++			per_cpu(migrate_task, src_cpu) = NULL;
++
++			if (!cpumask_test_cpu(env->dst_cpu, &p->cpus_allowed))
++				return NULL;
++
++		} else if (!can_migrate_task(p, env)) {
++			continue;
++		}
++#else
+ 		if (!can_migrate_task(p, env))
+ 			continue;
++#endif
+ 
+ 		detach_task(p, env);
+-
+ 		/*
+ 		 * Right now, this is only the second place where
+ 		 * lb_gained[env->idle] is updated (other is detach_tasks)
+@@ -9228,6 +9352,10 @@ void update_group_capacity(struct sched_domain *sd, int cpu)
+ 		for_each_cpu(cpu, sched_group_span(sdg)) {
+ 			struct sched_group_capacity *sgc;
+ 			struct rq *rq = cpu_rq(cpu);
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			if (cpumask_test_cpu(cpu, cpu_isolated_mask))
++				continue;
++#endif
+ 
+ 			/*
+ 			 * build_sched_domains() -> init_sched_groups_capacity()
+@@ -9259,8 +9387,12 @@ void update_group_capacity(struct sched_domain *sd, int cpu)
+ 		group = child->groups;
+ 		do {
+ 			struct sched_group_capacity *sgc = group->sgc;
+-
+-			capacity += sgc->capacity;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			cpumask_t *cpus = sched_group_cpus(group);
++			/* Revisit this later. This won't work for MT domain */
++			if (!cpu_isolated(cpumask_first(cpus)))
++#endif
++				capacity += sgc->capacity;
+ 			min_capacity = min(sgc->min_capacity, min_capacity);
+ 			max_capacity = max(sgc->max_capacity, max_capacity);
+ 			group = group->next;
+@@ -9445,7 +9577,8 @@ static inline void update_sg_lb_stats(struct lb_env *env,
+ 
+ 	for_each_cpu_and(i, sched_group_span(group), env->cpus) {
+ 		struct rq *rq = cpu_rq(i);
+-
++		if (cpu_isolated(i))
++			continue;
+ 		if ((env->flags & LBF_NOHZ_STATS) && update_nohz_stats(rq, false))
+ 			env->flags |= LBF_NOHZ_AGAIN;
+ 
+@@ -9488,8 +9621,25 @@ static inline void update_sg_lb_stats(struct lb_env *env,
+ 	}
+ 
+ 	/* Adjust by relative CPU capacity of the group */
+-	sgs->group_capacity = group->sgc->capacity;
+-	sgs->avg_load = (sgs->group_load*SCHED_CAPACITY_SCALE) / sgs->group_capacity;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		/* Isolated CPU has no weight */
++	if (!group->group_weight) {
++		sgs->group_capacity = 0;
++		sgs->avg_load = 0;
++		sgs->group_no_capacity = 1;
++		sgs->group_type = group_other;
++		sgs->group_weight = group->group_weight;
++	} else {
++#endif
++		sgs->group_capacity = group->sgc->capacity;
++		sgs->avg_load = (sgs->group_load*SCHED_CAPACITY_SCALE) /
++				sgs->group_capacity;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		sgs->group_weight = group->group_weight;
++		sgs->group_no_capacity = group_is_overloaded(env, sgs);
++		sgs->group_type = group_classify(group, sgs);
++	}
++#endif
+ 
+ 	if (sgs->sum_nr_running)
+ 		sgs->load_per_task = sgs->sum_weighted_load / sgs->sum_nr_running;
+@@ -9706,14 +9856,13 @@ next_group:
+ 		/* update overload indicator if we are at root domain */
+ 		WRITE_ONCE(rd->overload, sg_status & SG_OVERLOAD);
+ 
+-		/* Update over-utilization (tipping point, U >= 0) indicator */
++		/* Updateover-utilization (tipping point, U >= 0) indicator */
+ 		WRITE_ONCE(rd->overutilized, sg_status & SG_OVERUTILIZED);
+ 		trace_sched_overutilized(!!(sg_status & SG_OVERUTILIZED));
+ 	} else if (sg_status & SG_OVERUTILIZED) {
+ 		WRITE_ONCE(env->dst_rq->rd->overutilized, SG_OVERUTILIZED);
+ 		trace_sched_overutilized(1);
+ 	}
+-
+ }
+ 
+ /**
+@@ -10222,7 +10371,22 @@ static int need_active_balance(struct lb_env *env)
+ 	return unlikely(sd->nr_balance_failed > sd->cache_nice_tries+2);
+ }
+ 
++#ifndef CONFIG_MTK_SCHED_EXTENSION
+ static int active_load_balance_cpu_stop(void *data);
++#else
++int active_load_balance_cpu_stop(void *data);
++#endif
++
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++static int group_balance_cpu_not_isolated(struct sched_group *sg)
++{
++	cpumask_t cpus;
++
++	cpumask_and(&cpus, sched_group_cpus(sg), sched_group_mask(sg));
++	cpumask_andnot(&cpus, &cpus, cpu_isolated_mask);
++	return cpumask_first(&cpus);
++}
++#endif
+ 
+ static int should_we_balance(struct lb_env *env)
+ {
+@@ -10248,12 +10412,19 @@ static int should_we_balance(struct lb_env *env)
+ 		if (!idle_cpu(cpu))
+ 			continue;
+ 
++		if (cpu_isolated(cpu))
++			continue;
++
+ 		balance_cpu = cpu;
+ 		break;
+ 	}
+ 
+ 	if (balance_cpu == -1)
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		balance_cpu = group_balance_cpu_not_isolated(sg);
++#else
+ 		balance_cpu = group_balance_cpu(sg);
++#endif
+ 
+ 	/*
+ 	 * First idle CPU or the first CPU(busiest) in this sched group
+@@ -10457,12 +10628,22 @@ more_balance:
+ 				goto out_one_pinned;
+ 			}
+ 
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++			if (task_prefer_fit(busiest->curr, cpu_of(busiest))) {
++				raw_spin_unlock_irqrestore(&busiest->lock,
++							    flags);
++				env.flags |= LBF_ALL_PINNED;
++				goto out_one_pinned;
++			}
++#endif
++
+ 			/*
+ 			 * ->active_balance synchronizes accesses to
+ 			 * ->active_balance_work.  Once set, it's cleared
+ 			 * only after active load balance is finished.
+ 			 */
+-			if (!busiest->active_balance) {
++			if (!busiest->active_balance &&
++				!cpu_isolated(cpu_of(busiest))) {
+ 				busiest->active_balance = 1;
+ 				busiest->push_cpu = this_cpu;
+ 				active_balance = 1;
+@@ -10569,6 +10750,7 @@ update_next_balance(struct sched_domain *sd, unsigned long *next_balance)
+ 		*next_balance = next;
+ }
+ 
++#ifndef CONFIG_MTK_SCHED_EXTENSION
+ /*
+  * active_load_balance_cpu_stop is run by the CPU stopper. It pushes
+  * running tasks off the busiest CPU onto idle CPUs. It requires at
+@@ -10576,6 +10758,9 @@ update_next_balance(struct sched_domain *sd, unsigned long *next_balance)
+  * avoids physical / logical imbalances.
+  */
+ static int active_load_balance_cpu_stop(void *data)
++#else
++int active_load_balance_cpu_stop(void *data)
++#endif
+ {
+ 	struct rq *busiest_rq = data;
+ 	int busiest_cpu = cpu_of(busiest_rq);
+@@ -10593,7 +10778,11 @@ static int active_load_balance_cpu_stop(void *data)
+ 	 */
+ 	if (!cpu_active(busiest_cpu) || !cpu_active(target_cpu))
+ 		goto out_unlock;
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	if (!cpu_online(busiest_cpu) || !cpu_online(target_cpu) ||
++		cpu_isolated(busiest_cpu) || cpu_isolated(target_cpu))
++		goto out_unlock;
++#endif
+ 	/* Make sure the requested CPU hasn't gone down in the meantime: */
+ 	if (unlikely(busiest_cpu != smp_processor_id() ||
+ 		     !busiest_rq->active_balance))
+@@ -10668,7 +10857,16 @@ static DEFINE_SPINLOCK(balancing);
+  */
+ void update_max_interval(void)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_t avail_mask;
++	unsigned int available_cpus;
++
++	cpumask_andnot(&avail_mask, cpu_online_mask, cpu_isolated_mask);
++	available_cpus = cpumask_weight(&avail_mask);
++	max_load_balance_interval = HZ*available_cpus/10;
++#else
+ 	max_load_balance_interval = HZ*num_online_cpus()/10;
++#endif
+ }
+ 
+ /*
+@@ -10946,6 +11144,16 @@ unlock:
+ 	rcu_read_unlock();
+ }
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++void nohz_balance_clear_nohz_mask(int cpu)
++{
++	if (likely(cpumask_test_cpu(cpu, nohz.idle_cpus_mask))) {
++		cpumask_clear_cpu(cpu, nohz.idle_cpus_mask);
++		atomic_dec(&nohz.nr_cpus);
++	}
++}
++#endif
++
+ void nohz_balance_exit_idle(struct rq *rq)
+ {
+ 	SCHED_WARN_ON(rq != this_rq());
+@@ -10954,8 +11162,12 @@ void nohz_balance_exit_idle(struct rq *rq)
+ 		return;
+ 
+ 	rq->nohz_tick_stopped = 0;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	nohz_balance_clear_nohz_mask(cpu_of(rq));
++#else
+ 	cpumask_clear_cpu(rq->cpu, nohz.idle_cpus_mask);
+ 	atomic_dec(&nohz.nr_cpus);
++#endif
+ 
+ 	set_cpu_sd_state_busy(rq->cpu);
+ }
+@@ -10990,6 +11202,9 @@ void nohz_balance_enter_idle(int cpu)
+ 	if (!cpu_active(cpu))
+ 		return;
+ 
++	if (cpu_isolated(cpu))
++		return;
++
+ 	/* Spare idle load balancing on CPUs that don't want to be disturbed: */
+ 	if (!housekeeping_cpu(cpu, HK_FLAG_SCHED))
+ 		return;
+@@ -11077,7 +11292,8 @@ static bool _nohz_idle_balance(struct rq *this_rq, unsigned int flags,
+ 	for_each_cpu(balance_cpu, nohz.idle_cpus_mask) {
+ 		if (balance_cpu == this_cpu || !idle_cpu(balance_cpu))
+ 			continue;
+-
++		if (cpu_isolated(balance_cpu))
++			continue;
+ 		/*
+ 		 * If this CPU gets work to do, stop the load balancing
+ 		 * work being done for other CPUs. Next load
+@@ -11226,9 +11442,11 @@ static int idle_balance(struct rq *this_rq, struct rq_flags *rf)
+ 	unsigned long next_balance = jiffies + HZ;
+ 	int this_cpu = this_rq->cpu;
+ 	struct sched_domain *sd;
+-	int pulled_task = 0;
++	int pulled_task = 0, overload;
+ 	u64 curr_cost = 0;
+ 
++	if (cpu_isolated(this_cpu))
++		return 0;
+ 	/*
+ 	 * We must set idle_stamp _before_ calling idle_balance(), such that we
+ 	 * measure the duration of idle_balance() as idle time.
+@@ -11249,15 +11467,21 @@ static int idle_balance(struct rq *this_rq, struct rq_flags *rf)
+ 	 */
+ 	rq_unpin_lock(this_rq, rf);
+ 
++	overload = READ_ONCE(this_rq->rd->overload);
+ 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
+-	    !READ_ONCE(this_rq->rd->overload)) {
++	    !overload) {
+ 
+ 		rcu_read_lock();
+ 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
+ 		if (sd)
+ 			update_next_balance(sd, &next_balance);
+ 		rcu_read_unlock();
+-
++#ifdef CONFIG_MTK_IDLE_BALANCE_ENHANCEMENT
++		if (!overload) {
++			raw_spin_unlock(&this_rq->lock);
++			goto hinted_idle_pull;
++		}
++#endif
+ 		nohz_newidle_balance(this_rq);
+ 
+ 		goto out;
+@@ -11304,6 +11528,13 @@ static int idle_balance(struct rq *this_rq, struct rq_flags *rf)
+ 	}
+ 	rcu_read_unlock();
+ 
++#ifdef CONFIG_MTK_IDLE_BALANCE_ENHANCEMENT
++hinted_idle_pull:
++	/* We could not pull task to this_cpu when this_rq offline */
++	if (this_rq->online && !pulled_task)
++		pulled_task = aggressive_idle_pull(this_cpu);
++#endif
++
+ 	raw_spin_lock(&this_rq->lock);
+ 
+ 	if (curr_cost > this_rq->max_idle_balance_cost)
+@@ -11366,7 +11597,7 @@ static __latent_entropy void run_rebalance_domains(struct softirq_action *h)
+ void trigger_load_balance(struct rq *rq)
+ {
+ 	/* Don't need to rebalance while attached to NULL domain */
+-	if (unlikely(on_null_domain(rq)))
++	if (unlikely(on_null_domain(rq)) || cpu_isolated(cpu_of(rq)))
+ 		return;
+ 
+ 	if (time_after_eq(jiffies, rq->next_balance))
+@@ -11390,6 +11621,185 @@ static void rq_offline_fair(struct rq *rq)
+ 	unthrottle_offline_cfs_rqs(rq);
+ }
+ 
++#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
++void task_check_for_rotation(struct rq *src_rq)
++{
++	u64 wc, wait, max_wait = 0, run, max_run = 0;
++	int deserved_cpu = nr_cpu_ids, dst_cpu = nr_cpu_ids;
++	int i, src_cpu = cpu_of(src_rq);
++	struct rq *dst_rq;
++	struct task_rotate_work *wr = NULL;
++	int heavy_task = 0;
++	int force = 0;
++
++	if (!big_task_rotation_enable)
++		return;
++
++	if (is_max_capacity_cpu(src_cpu))
++		return;
++
++	for_each_possible_cpu(i) {
++		struct rq *rq = cpu_rq(i);
++		struct task_struct *curr_task = rq->curr;
++
++		if (curr_task &&
++			!task_fits_capacity(curr_task, capacity_of(i)))
++			heavy_task += 1;
++	}
++
++	if (heavy_task < HEAVY_TASK_NUM)
++		return;
++
++	wc = ktime_get_ns();
++	for_each_possible_cpu(i) {
++		struct rq *rq = cpu_rq(i);
++
++		if (!is_min_capacity_cpu(i))
++			continue;
++
++		if (is_reserved(i))
++			continue;
++
++		if (!rq->misfit_task_load || rq->curr->sched_class !=
++						&fair_sched_class)
++			continue;
++
++		wait = wc - rq->curr->last_enqueued_ts;
++
++		if (wait > max_wait) {
++			max_wait = wait;
++			deserved_cpu = i;
++		}
++	}
++
++	if (deserved_cpu != src_cpu)
++		return;
++
++	for_each_possible_cpu(i) {
++		struct rq *rq = cpu_rq(i);
++
++		if (capacity_orig_of(i) <= capacity_orig_of(src_cpu))
++			continue;
++
++		if (is_reserved(i))
++			continue;
++
++		if (rq->curr->sched_class != &fair_sched_class)
++			continue;
++
++		if (rq->nr_running > 1)
++			continue;
++
++		run = wc - rq->curr->last_enqueued_ts;
++
++		if (run < TASK_ROTATION_THRESHOLD_NS)
++			continue;
++
++		if (run > max_run) {
++			max_run = run;
++			dst_cpu = i;
++		}
++	}
++
++	if (dst_cpu == nr_cpu_ids)
++		return;
++
++	dst_rq = cpu_rq(dst_cpu);
++
++	double_rq_lock(src_rq, dst_rq);
++	if (dst_rq->curr->sched_class == &fair_sched_class) {
++		if (!cpumask_test_cpu(dst_cpu,
++					&(src_rq->curr)->cpus_allowed) ||
++			!cpumask_test_cpu(src_cpu,
++					&(dst_rq->curr)->cpus_allowed)) {
++			double_rq_unlock(src_rq, dst_rq);
++			return;
++		}
++
++		if (!src_rq->active_balance && !dst_rq->active_balance) {
++			src_rq->active_balance = MIGR_ROTATION;
++			dst_rq->active_balance = MIGR_ROTATION;
++
++			get_task_struct(src_rq->curr);
++			get_task_struct(dst_rq->curr);
++
++			wr = &per_cpu(task_rotate_works, src_cpu);
++
++			wr->src_task = src_rq->curr;
++			wr->dst_task = dst_rq->curr;
++
++			wr->src_cpu = src_rq->cpu;
++			wr->dst_cpu = dst_rq->cpu;
++			force = 1;
++		}
++	}
++	double_rq_unlock(src_rq, dst_rq);
++
++	if (force) {
++		queue_work_on(src_cpu, system_highpri_wq, &wr->w);
++		trace_sched_big_task_rotation(wr->src_cpu, wr->dst_cpu,
++					wr->src_task->pid, wr->dst_task->pid,
++					false, set_uclamp);
++	}
++}
++
++static DEFINE_RAW_SPINLOCK(migration_lock);
++static bool big_task_migration_enable = true;
++void check_for_migration(struct task_struct *p)
++{
++	int new_cpu;
++	int cpu = task_cpu(p);
++	struct rq *rq = cpu_rq(cpu);
++	int i, heavy_task = 0;
++	struct task_rotate_reset_uclamp_work *wr = NULL;
++
++	for_each_possible_cpu(i) {
++		struct rq *rq = cpu_rq(i);
++		struct task_struct *curr_task = rq->curr;
++
++		if (curr_task &&
++			!task_fits_capacity(curr_task, capacity_of(i)))
++			heavy_task += 1;
++	}
++
++	if (heavy_task < HEAVY_TASK_NUM && set_uclamp) {
++		wr = &task_rotate_reset_uclamp_works;
++		if (wr) {
++			queue_work_on(cpu, system_highpri_wq, &wr->w);
++		}
++	}
++
++	if (rq->misfit_task_load) {
++		if (rq->curr->state != TASK_RUNNING ||
++			rq->curr->nr_cpus_allowed == 1)
++			return;
++
++		raw_spin_lock(&migration_lock);
++		rcu_read_lock();
++		new_cpu = select_task_rq_fair(p, cpu, SD_BALANCE_WAKE, 0, 1);
++		rcu_read_unlock();
++
++		if (capacity_orig_of(new_cpu) > capacity_orig_of(cpu)
++			&& !rq->rd->overutilized) {
++			if (!big_task_migration_enable) {
++				raw_spin_unlock(&migration_lock);
++				return;
++			}
++
++			raw_spin_unlock(&migration_lock);
++			get_task_struct(p);
++			migrate_running_task(new_cpu, p, rq);
++			put_task_struct(p);
++			trace_sched_big_task_migration(p->pid, cpu, new_cpu);
++			return;
++		}
++
++		task_check_for_rotation(rq);
++		raw_spin_unlock(&migration_lock);
++	}
++}
++#endif /* CONFIG_MTK_SCHED_BIG_TASK_MIGRATE */
++
+ #endif /* CONFIG_SMP */
+ 
+ /*
+@@ -11437,6 +11847,9 @@ static void task_fork_fair(struct task_struct *p)
+ 	if (curr) {
+ 		update_curr(cfs_rq);
+ 		se->vruntime = curr->vruntime;
++#ifdef CONFIG_SCHED_BORE
++	update_burst_score(se);
++#endif // CONFIG_SCHED_BORE
+ 	}
+ #ifdef CONFIG_SCHED_BORE
+ 	update_burst_score(se);
+@@ -11632,9 +12045,6 @@ static void set_curr_task_fair(struct rq *rq)
+ 		set_next_entity(cfs_rq, se);
+ 		/* ensure bandwidth has been allocated on our new cfs_rq */
+ 		account_cfs_rq_runtime(cfs_rq, 0);
+-#ifdef CONFIG_SCHED_BORE
+-	update_burst_score(se);
+-#endif // CONFIG_SCHED_BORE
+ 	}
+ }
+ 
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 6c8103c..ac1bda6 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -74,19 +74,11 @@ SCHED_FEAT(WARN_DOUBLE_CLOCK, false)
+  * rq lock and possibly create a large contention, sending an
+  * IPI to that CPU and let that CPU push the RT task to where
+  * it should go may be a better scenario.
+- *
+- * This is best for PREEMPT_RT, but for non-RT it can cause issues
+- * when preemption is disabled for long periods of time. Have
+- * it only default enabled for PREEMPT_RT.
+  */
+-# ifdef CONFIG_PREEMPT_RT
+ SCHED_FEAT(RT_PUSH_IPI, true)
+-# else
+-SCHED_FEAT(RT_PUSH_IPI, false)
+-# endif
+ #endif
+ 
+-SCHED_FEAT(RT_RUNTIME_SHARE, true)
++SCHED_FEAT(RT_RUNTIME_SHARE, false)
+ SCHED_FEAT(LB_MIN, false)
+ SCHED_FEAT(ATTACH_AGE_LOAD, true)
+ 
+@@ -100,6 +92,11 @@ SCHED_FEAT(WA_BIAS, true)
+ SCHED_FEAT(UTIL_EST, true)
+ SCHED_FEAT(UTIL_EST_FASTUP, true)
+ 
++/*
++ * Utilization clamping lazy update.
++ */
++SCHED_FEAT(UCLAMP_LAZY_UPDATE, false)
++
+ /*
+  * Fast pre-selection of CPU candidates for EAS.
+  */
+@@ -119,11 +116,6 @@ SCHED_FEAT(SCHED_MTK_EAS, true)
+ SCHED_FEAT(SCHED_MTK_EAS, false)
+ #endif
+ 
+-/*
+- * Request max frequency from schedutil whenever a RT task is running.
+- */
+-SCHED_FEAT(SUGOV_RT_MAX_FREQ, false)
+-
+ /*
+  * Apply schedtune boost hold to tasks of all sched classes.
+  * If enabled, schedtune will hold the boost applied to a CPU
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index c90b530..b1b78f5 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -181,7 +181,7 @@ static void cpuidle_idle_call(void)
+ 
+ 		next_state = cpuidle_find_deepest_state(drv, dev);
+ 		call_cpuidle(drv, dev, next_state);
+-	} else if (drv->state_count > 1) {
++	} else {
+ 		bool stop_tick = true;
+ 
+ 		/*
+@@ -199,15 +199,6 @@ static void cpuidle_idle_call(void)
+ 		 * Give the governor an opportunity to reflect on the outcome
+ 		 */
+ 		cpuidle_reflect(dev, entered_state);
+-	} else {
+-		tick_nohz_idle_retain_tick();
+-
+-		/*
+-		 * If there is only a single idle state (or none), there is
+-		 * nothing meaningful for the governor to choose.  Skip the
+-		 * governor and always use state 0.
+-		 */
+-		call_cpuidle(drv, dev, 0);
+ 	}
+ 
+ exit_idle:
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index 0b8784e..d4838ba 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -572,8 +572,11 @@ static void psi_schedule_poll_work(struct psi_group *group, unsigned long delay)
+ 	 * kworker might be NULL in case psi_trigger_destroy races with
+ 	 * psi_task_change (hotpath) which can't use locks
+ 	 */
+-	if (likely(kworker))
++	if (likely(kworker)) {
++		lockdep_off();
+ 		kthread_queue_delayed_work(kworker, &group->poll_work, delay);
++		lockdep_on();
++	}
+ 	else
+ 		atomic_set(&group->poll_scheduled, 0);
+ 
+diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
+index d237ed9..3b43600 100644
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -267,7 +267,8 @@ static void pull_rt_task(struct rq *this_rq);
+ static inline bool need_pull_rt_task(struct rq *rq, struct task_struct *prev)
+ {
+ 	/* Try to pull RT tasks here if we lower this rq's prio */
+-	return rq->rt.highest_prio.curr > prev->prio;
++	return rq->rt.highest_prio.curr > prev->prio &&
++		 !cpu_isolated(cpu_of(rq));
+ }
+ 
+ static inline int rt_overloaded(struct rq *rq)
+@@ -904,6 +905,11 @@ static int do_sched_rt_period_timer(struct rt_bandwidth *rt_b, int overrun)
+ 				rt_rq->rt_throttled = 0;
+ 				enqueue = 1;
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++				printk_deferred("[name:rt&]sched: RT throttling inactivated cpu=%d\n",
++						i);
++#endif
++
+ 				/*
+ 				 * When we're idle and a woken (rt) task is
+ 				 * throttled check_preempt_curr() will set
+@@ -972,7 +978,11 @@ static int sched_rt_runtime_exceeded(struct rt_rq *rt_rq)
+ 		 */
+ 		if (likely(rt_b->rt_runtime)) {
+ 			rt_rq->rt_throttled = 1;
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++			printk_deferred("[name:rt&]sched: RT throttling activated\n");
++#else
+ 			printk_deferred_once("sched: RT throttling activated\n");
++#endif
+ 		} else {
+ 			/*
+ 			 * In case we did anyway, make it go away,
+@@ -1449,7 +1459,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
+ 	bool test;
+ 
+ 	/* For anything but wake ups, just return the task_cpu */
+-	if (sd_flag != SD_BALANCE_WAKE && sd_flag != SD_BALANCE_FORK)
++	if (sd_flag != SD_BALANCE_WAKE && sd_flag != SD_BALANCE_FORK
++			&& !cpu_isolated(cpu))
+ 		goto out;
+ 
+ 	rq = cpu_rq(cpu);
+@@ -1495,7 +1506,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
+ 	       unlikely(rt_task(curr)) &&
+ 	       (curr->nr_cpus_allowed < 2 || curr->prio <= p->prio);
+ 
+-	if (test || !rt_task_fits_capacity(p, cpu)) {
++	if (test || !rt_task_fits_capacity(p, cpu) || cpu_isolated(cpu)) {
+ #endif
+ 		int target = find_lowest_rq(p);
+ 
+@@ -1511,7 +1522,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int sd_flag, int flags,
+ 		 * not running a lower priority task.
+ 		 */
+ 		if (target != -1 &&
+-		    p->prio < cpu_rq(target)->rt.highest_prio.curr)
++		    p->prio < cpu_rq(target)->rt.highest_prio.curr &&
++			!cpu_isolated(target))
+ 			cpu = target;
+ 	}
+ 
+@@ -1519,6 +1531,9 @@ out_unlock:
+ 	rcu_read_unlock();
+ 
+ out:
++#ifdef CONFIG_MTK_SCHED_CPU_PREFER
++	cpu = select_task_prefer_cpu(p, cpu);
++#endif
+ 	return cpu;
+ }
+ 
+@@ -1763,11 +1778,11 @@ static int find_lowest_rq(struct task_struct *task)
+ 
+ #ifdef CONFIG_MTK_SCHED_INTEROP
+ 	/* Choose task_cpu if it is idle and it fits lowest_mask */
+-	if (cpumask_test_cpu(cpu, lowest_mask) &&
++	if (cpumask_test_cpu(cpu, lowest_mask) && idle_cpu(cpu) &&
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+ 		cpu_is_slowest(cpu) &&
+ #endif
+-		idle_cpu(cpu))
++		!cpu_isolated(cpu))
+ 		return cpu;
+ 
+ 	if (pod_is_ready()) {
+@@ -1778,7 +1793,7 @@ static int find_lowest_rq(struct task_struct *task)
+ 		for (i = 0; i < domain_cnt; i++) {
+ 			for_each_cpu(iter_cpu, &tmp_domain[i]->possible_cpus) {
+ 				if (cpumask_test_cpu(iter_cpu, lowest_mask) &&
+-					idle_cpu(iter_cpu))
++					idle_cpu(iter_cpu) && !cpu_isolated(iter_cpu))
+ 					return iter_cpu;
+ 			}
+ 		}
+@@ -1813,14 +1828,15 @@ static int find_lowest_rq(struct task_struct *task)
+ 			 * remote processor.
+ 			 */
+ 			if (this_cpu != -1 &&
+-			    cpumask_test_cpu(this_cpu, sched_domain_span(sd))) {
++			    cpumask_test_cpu(this_cpu, sched_domain_span(sd)) &&
++				!cpu_isolated(this_cpu)) {
+ 				rcu_read_unlock();
+ 				return this_cpu;
+ 			}
+ 
+ 			best_cpu = cpumask_first_and(lowest_mask,
+ 						     sched_domain_span(sd));
+-			if (best_cpu < nr_cpu_ids) {
++			if (best_cpu < nr_cpu_ids && !cpu_isolated(best_cpu)) {
+ 				rcu_read_unlock();
+ 				return best_cpu;
+ 			}
+@@ -1833,11 +1849,11 @@ static int find_lowest_rq(struct task_struct *task)
+ 	 * just give the caller *something* to work with from the compatible
+ 	 * locations.
+ 	 */
+-	if (this_cpu != -1)
++	if (this_cpu != -1 && !cpu_isolated(this_cpu))
+ 		return this_cpu;
+ 
+ 	cpu = cpumask_any(lowest_mask);
+-	if (cpu < nr_cpu_ids)
++	if (cpu < nr_cpu_ids && !cpu_isolated(cpu))
+ 		return cpu;
+ 
+ 	return -1;
+@@ -2073,7 +2089,6 @@ static void push_rt_tasks(struct rq *rq)
+  */
+ static int rto_next_cpu(struct root_domain *rd)
+ {
+-	int this_cpu = smp_processor_id();
+ 	int next;
+ 	int cpu;
+ 
+@@ -2097,10 +2112,6 @@ static int rto_next_cpu(struct root_domain *rd)
+ 
+ 		rd->rto_cpu = cpu;
+ 
+-		/* Do not send IPI to self */
+-		if (cpu == this_cpu)
+-			continue;
+-
+ 		if (cpu < nr_cpu_ids)
+ 			return cpu;
+ 
+@@ -2353,7 +2364,8 @@ static void switched_from_rt(struct rq *rq, struct task_struct *p)
+ 	 * we may need to handle the pulling of RT tasks
+ 	 * now.
+ 	 */
+-	if (!task_on_rq_queued(p) || rq->rt.rt_nr_running)
++	if (!task_on_rq_queued(p) || rq->rt.rt_nr_running ||
++		cpu_isolated(cpu_of(rq)))
+ 		return;
+ 
+ 	rt_queue_pull_task(rq);
+@@ -2612,7 +2624,7 @@ static int tg_rt_schedulable(struct task_group *tg, void *data)
+ {
+ 	struct rt_schedulable_data *d = data;
+ 	struct task_group *child;
+-	u64 total, sum = 0;
++	unsigned long total, sum = 0;
+ 	u64 period, runtime;
+ 
+ 	period = ktime_to_ns(tg->rt_bandwidth.rt_period);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index a57e81a..9cb145c 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -1027,6 +1027,7 @@ struct rq {
+ 	struct cpuidle_state	*idle_state;
+ 	int			idle_state_idx;
+ #endif
++
+ };
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+@@ -1319,8 +1320,6 @@ enum numa_faults_stats {
+ };
+ extern void sched_setnuma(struct task_struct *p, int node);
+ extern int migrate_task_to(struct task_struct *p, int cpu);
+-extern int migrate_swap(struct task_struct *p, struct task_struct *t,
+-			int cpu, int scpu);
+ extern void init_numa_balancing(unsigned long clone_flags, struct task_struct *p);
+ #else
+ static inline void
+@@ -1329,6 +1328,11 @@ init_numa_balancing(unsigned long clone_flags, struct task_struct *p)
+ }
+ #endif /* CONFIG_NUMA_BALANCING */
+ 
++#if defined(CONFIG_NUMA_BALANCING) || defined(CONFIG_MTK_SCHED_BIG_TASK_MIGRATE)
++extern int migrate_swap(struct task_struct *p, struct task_struct *t,
++			int cpu, int scpu);
++#endif
++
+ #ifdef CONFIG_SMP
+ 
+ static inline void
+@@ -1435,7 +1439,6 @@ struct sched_group {
+ 	struct sched_group_capacity *sgc;
+ 	int			asym_prefer_cpu;	/* CPU of highest priority in group */
+ 	unsigned int        idle_cpus;
+-
+ 	/*
+ 	 * The CPUs this group covers.
+ 	 *
+@@ -1738,8 +1741,6 @@ struct sched_class {
+ 
+ 	void (*enqueue_task) (struct rq *rq, struct task_struct *p, int flags);
+ 	void (*dequeue_task) (struct rq *rq, struct task_struct *p, int flags);
+-	void (*yield_task)   (struct rq *rq);
+-	bool (*yield_to_task)(struct rq *rq, struct task_struct *p, bool preempt);
+ 
+ 	void (*check_preempt_curr)(struct rq *rq, struct task_struct *p, int flags);
+ 
+@@ -1773,7 +1774,6 @@ struct sched_class {
+ 	void (*set_curr_task)(struct rq *rq);
+ 	void (*task_tick)(struct rq *rq, struct task_struct *p, int queued);
+ 	void (*task_fork)(struct task_struct *p);
+-	void (*task_dead)(struct task_struct *p);
+ 
+ 	/*
+ 	 * The switched_from() call is allowed to drop rq->lock, therefore we
+@@ -1790,12 +1790,18 @@ struct sched_class {
+ 
+ 	void (*update_curr)(struct rq *rq);
+ 
++	void (*yield_task)(struct rq *rq);
++	bool (*yield_to_task)(struct rq *rq, struct task_struct *p,
++				bool preempt);
++
+ #define TASK_SET_GROUP		0
+ #define TASK_MOVE_GROUP		1
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	void (*task_change_group)(struct task_struct *p, int type);
+ #endif
++
++	void (*task_dead)(struct task_struct *p);
+ };
+ 
+ static inline void put_prev_task(struct rq *rq, struct task_struct *prev)
+@@ -1905,7 +1911,7 @@ extern void init_dl_rq_bw_ratio(struct dl_rq *dl_rq);
+ #define BW_SHIFT		20
+ #define BW_UNIT			(1 << BW_SHIFT)
+ #define RATIO_SHIFT		8
+-u64 to_ratio(u64 period, u64 runtime);
++unsigned long to_ratio(u64 period, u64 runtime);
+ 
+ extern void init_entity_runnable_average(struct sched_entity *se);
+ extern void post_init_entity_util_avg(struct sched_entity *se);
+@@ -1941,10 +1947,25 @@ static inline int sched_tick_offload_init(void) { return 0; }
+ static inline void sched_update_tick_dependency(struct rq *rq) { }
+ #endif
+ 
++#ifdef CONFIG_MTK_CORE_CTL
++extern void sched_update_nr_prod(int cpu, unsigned long nr_running, int inc);
++extern void sched_max_util_task(int *cpu, int *pid, int *util, int *boost);
++extern void sched_max_util_task_tracking(void);
++#endif
++
++#ifdef CONFIG_MTK_CORE_CTL
++extern int
++inc_nr_heavy_running(int invoker, struct task_struct *p, int inc, bool ack_cap);
++#endif
++
+ static inline void add_nr_running(struct rq *rq, unsigned count)
+ {
+ 	unsigned prev_nr = rq->nr_running;
+ 
++
++#ifdef CONFIG_MTK_CORE_CTL
++	sched_update_nr_prod(cpu_of(rq), rq->nr_running, count);
++#endif
+ 	rq->nr_running = prev_nr + count;
+ 
+ 	if (prev_nr < 2 && rq->nr_running >= 2) {
+@@ -1959,6 +1980,9 @@ static inline void add_nr_running(struct rq *rq, unsigned count)
+ 
+ static inline void sub_nr_running(struct rq *rq, unsigned count)
+ {
++#ifdef CONFIG_MTK_CORE_CTL
++	sched_update_nr_prod(cpu_of(rq), rq->nr_running, -count);
++#endif
+ 	rq->nr_running -= count;
+ 	/* Check if we still need preemption */
+ 	sched_update_tick_dependency(rq);
+@@ -2340,7 +2364,13 @@ static inline void cpufreq_update_util(struct rq *rq, unsigned int flags) {}
+ #endif /* CONFIG_CPU_FREQ */
+ 
+ #ifdef CONFIG_UCLAMP_TASK
++extern struct mutex uclamp_mutex;
++
+ unsigned long uclamp_eff_value(struct task_struct *p, enum uclamp_id clamp_id);
++inline void uclamp_se_set(struct uclamp_se *uc_se,
++				 unsigned int value, bool user_defined);
++void
++uclamp_update_active_tasks(struct cgroup_subsys_state *css);
+ 
+ /**
+  * uclamp_rq_util_with - clamp @util with @rq and @p effective uclamp values.
+@@ -2395,6 +2425,33 @@ out:
+ 	return clamp(util, min_util, max_util);
+ }
+ 
++/* Integer rounded range for each bucket */
++#define UCLAMP_BUCKET_DELTA \
++	DIV_ROUND_CLOSEST(SCHED_CAPACITY_SCALE, UCLAMP_BUCKETS)
++
++#define for_each_clamp_id(clamp_id) \
++	for ((clamp_id) = 0; (clamp_id) < UCLAMP_CNT; (clamp_id)++)
++
++static inline unsigned int uclamp_bucket_id(unsigned int clamp_value)
++{
++	return min_t(unsigned int, clamp_value / UCLAMP_BUCKET_DELTA, UCLAMP_BUCKETS - 1);
++}
++
++static inline unsigned int uclamp_bucket_base_value(unsigned int clamp_value)
++{
++	return UCLAMP_BUCKET_DELTA * uclamp_bucket_id(clamp_value);
++}
++static inline unsigned int uclamp_none(enum uclamp_id clamp_id)
++{
++	if (clamp_id == UCLAMP_MIN)
++		return 0;
++	return SCHED_CAPACITY_SCALE;
++}
++static inline unsigned int uclamp_value(unsigned int cpu, int clamp_id)
++{
++	return cpu_rq(cpu)->uclamp[clamp_id].value;
++}
++
+ /*
+  * When uclamp is compiled in, the aggregation at rq level is 'turned off'
+  * by default in the fast path and only gets turned on once userspace performs
+diff --git a/kernel/sched/stubs.c b/kernel/sched/stubs.c
+index 718eb69..b7d3621 100644
+--- a/kernel/sched/stubs.c
++++ b/kernel/sched/stubs.c
+@@ -7,19 +7,51 @@
+ 
+ int sched_isolate_cpu(int cpu)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	int err = -EINVAL;
++
++	if (cpu >= nr_cpu_ids)
++		return err;
++
++	err = _sched_isolate_cpu(cpu);
++
++	return err;
++#else
+ 	return -EINVAL;
++#endif
+ }
+ EXPORT_SYMBOL_GPL(sched_isolate_cpu);
+ 
+ int sched_unisolate_cpu_unlocked(int cpu)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	int err = -EINVAL;
++
++	if (cpu >= nr_cpu_ids)
++		return err;
++
++	err = __sched_deisolate_cpu_unlocked(cpu);
++
++	return err;
++#else
+ 	return -EINVAL;
++#endif
+ }
+ EXPORT_SYMBOL_GPL(sched_unisolate_cpu_unlocked);
+ 
+ int sched_unisolate_cpu(int cpu)
+ {
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	int err = -EINVAL;
++
++	if (cpu >= nr_cpu_ids)
++		return err;
++
++	err =  _sched_deisolate_cpu(cpu);
++	return err;
++#else
+ 	return -EINVAL;
++#endif
+ }
+ EXPORT_SYMBOL_GPL(sched_unisolate_cpu);
+ 
+diff --git a/kernel/sched/topology.c b/kernel/sched/topology.c
+index 2e7d640..7cf2bf3 100644
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -357,9 +357,6 @@ static bool build_perf_domains(const struct cpumask *cpu_map)
+ 			pr_info("rd %*pbl: CPUs do not have asymmetric capacities\n",
+ 					cpumask_pr_args(cpu_map));
+ 		}
+-#ifndef CONFIG_MTK_SCHED_EXTENSION
+-		goto free;
+-#endif
+ 	}
+ 
+ 	for_each_cpu(i, cpu_map) {
+@@ -1152,14 +1149,22 @@ build_sched_groups(struct sched_domain *sd, int cpu)
+ static void init_sched_groups_capacity(int cpu, struct sched_domain *sd)
+ {
+ 	struct sched_group *sg = sd->groups;
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++	cpumask_t avail_mask;
++#endif
+ 	WARN_ON(!sg);
+ 
+ 	do {
+ 		int cpu, max_cpu = -1;
+-
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		cpumask_andnot(&avail_mask, sched_group_span(sg),
++							cpu_isolated_mask);
++#endif
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++		sg->group_weight = cpumask_weight(&avail_mask);
++#else
+ 		sg->group_weight = cpumask_weight(sched_group_span(sg));
+-
++#endif
+ 		if (!(sd->flags & SD_ASYM_PACKING))
+ 			goto next;
+ 
+@@ -1181,6 +1186,13 @@ next:
+ 	update_group_capacity(sd, cpu);
+ }
+ 
++#ifdef CONFIG_MTK_SCHED_EXTENSION
++void iso_init_sched_groups_capacity(int cpu, struct sched_domain *sd)
++{
++	 init_sched_groups_capacity(cpu, sd);
++}
++#endif
++
+ /*
+  * Initializers for schedule domains
+  * Non-inlined to reduce accumulated stack pressure in build_sched_domains()
+diff --git a/kernel/sched/tune.c b/kernel/sched/tune.c
+index f46b511..db1c59f 100644
+--- a/kernel/sched/tune.c
++++ b/kernel/sched/tune.c
+@@ -92,6 +92,15 @@ struct schedtune {
+ 	/* Hint to bias scheduling of tasks on that SchedTune CGroup
+ 	 * towards idle CPUs */
+ 	int prefer_idle;
++
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++	/* The two decimal precision [%] value requested from user-space */
++	unsigned int		uclamp_pct[UCLAMP_CNT];
++	/* Clamp values requested for a task group */
++	struct uclamp_se	uclamp_req[UCLAMP_CNT];
++	/* Effective clamp values used for a task group */
++	struct uclamp_se	uclamp[UCLAMP_CNT];
++#endif
+ };
+ 
+ static inline struct schedtune *css_st(struct cgroup_subsys_state *css)
+@@ -118,7 +127,7 @@ static inline struct schedtune *parent_st(struct schedtune *st)
+  * By default, system-wide boosting is disabled, i.e. no boosting is applied
+  * to tasks which are not into a child control group.
+  */
+-static struct schedtune
++struct schedtune
+ root_schedtune = {
+ 	.boost	= 0,
+ 	.prefer_idle = 0,
+@@ -135,7 +144,7 @@ root_schedtune = {
+  *    implementation especially for the computation of the per-CPU boost
+  *    value
+  */
+-#define BOOSTGROUPS_COUNT 6
++#define BOOSTGROUPS_COUNT 10
+ 
+ /* Array of configured boostgroups */
+ static struct schedtune *allocated_group[BOOSTGROUPS_COUNT] = {
+@@ -143,6 +152,11 @@ static struct schedtune *allocated_group[BOOSTGROUPS_COUNT] = {
+ 	NULL,
+ };
+ 
++static inline bool is_group_idx_valid(int idx)
++{
++	return idx >= 0 && idx < BOOSTGROUPS_COUNT;
++}
++
+ /* SchedTune boost groups
+  * Keep track of all the boost groups which impact on CPU, for example when a
+  * CPU has two RUNNABLE tasks belonging to two different boost groups and thus
+@@ -510,6 +524,60 @@ int schedtune_prefer_idle(struct task_struct *p)
+ 	return prefer_idle;
+ }
+ 
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++void init_root_st_uclamp(int clamp_id)
++{
++	struct uclamp_se uc_max = {};
++
++	uc_max.value = uclamp_none(UCLAMP_MAX);
++	uc_max.bucket_id = uclamp_bucket_id(uc_max.value);
++	uc_max.user_defined = false;
++
++	root_schedtune.uclamp_req[clamp_id] = uc_max;
++	root_schedtune.uclamp[clamp_id] = uc_max;
++}
++
++struct uclamp_se
++uclamp_st_restrict(struct task_struct *p, enum uclamp_id clamp_id)
++{
++	struct uclamp_se uc_req = p->uclamp_req[clamp_id];
++	struct uclamp_se uc_max;
++
++	rcu_read_lock();
++	/*
++	 * Tasks in autogroups or root task group will be
++	 * restricted by system defaults.
++	 */
++	if (task_schedtune(p) == &root_schedtune)
++		goto unlock;
++
++	uc_max = task_schedtune(p)->uclamp[clamp_id];
++
++	if (UCLAMP_MIN == clamp_id && 0 == uc_max.value)
++		goto unlock;
++	if (!uc_req.user_defined || (uc_req.value != uc_max.value &&
++						uc_max.value != uclamp_none(clamp_id))) {
++		rcu_read_unlock();
++		return uc_max;
++	}
++unlock:
++	rcu_read_unlock();
++	return uc_req;
++}
++
++static inline void alloc_uclamp_sched_group(struct schedtune *st,
++					    struct schedtune *parent)
++{
++	enum uclamp_id clamp_id;
++
++	for_each_clamp_id(clamp_id) {
++		uclamp_se_set(&st->uclamp_req[clamp_id],
++			      uclamp_none(clamp_id), false);
++		st->uclamp[clamp_id] = parent->uclamp[clamp_id];
++	}
++}
++#endif
++
+ static u64
+ prefer_idle_read(struct cgroup_subsys_state *css, struct cftype *cft)
+ {
+@@ -553,6 +621,185 @@ boost_write(struct cgroup_subsys_state *css, struct cftype *cft,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++static void cpu_util_update_eff(struct cgroup_subsys_state *css)
++{
++	struct cgroup_subsys_state *top_css = css;
++	struct uclamp_se *uc_se = NULL;
++	unsigned int eff[UCLAMP_CNT];
++	enum uclamp_id clamp_id;
++	unsigned int clamps;
++
++	css_for_each_descendant_pre(css, top_css) {
++
++		for_each_clamp_id(clamp_id) {
++			/* Assume effective clamps matches requested clamps */
++			eff[clamp_id] = css_st(css)->uclamp_req[clamp_id].value;
++		}
++		/* Ensure protection is always capped by limit */
++		eff[UCLAMP_MIN] = min(eff[UCLAMP_MIN], eff[UCLAMP_MAX]);
++
++		/* Propagate most restrictive effective clamps */
++		clamps = 0x0;
++		uc_se = css_st(css)->uclamp;
++		for_each_clamp_id(clamp_id) {
++			if (eff[clamp_id] == uc_se[clamp_id].value)
++				continue;
++			uc_se[clamp_id].value = eff[clamp_id];
++			uc_se[clamp_id].bucket_id =
++				uclamp_bucket_id(eff[clamp_id]);
++			clamps |= (0x1 << clamp_id);
++		}
++		if (!clamps) {
++			css = css_rightmost_descendant(css);
++			continue;
++		}
++
++		/* Immediately update descendants RUNNABLE tasks */
++		uclamp_update_active_tasks(css);
++	}
++}
++
++void uclamp_update_root_st(void)
++{
++	struct schedtune *st = &root_schedtune;
++
++	uclamp_se_set(&st->uclamp_req[UCLAMP_MIN],
++		      sysctl_sched_uclamp_util_min, false);
++	uclamp_se_set(&st->uclamp_req[UCLAMP_MAX],
++		      sysctl_sched_uclamp_util_max, false);
++
++	rcu_read_lock();
++	cpu_util_update_eff(&root_schedtune.css);
++	rcu_read_unlock();
++}
++/*
++ * Integer 10^N with a given N exponent by casting to integer the literal "1eN"
++ * C expression. Since there is no way to convert a macro argument (N) into a
++ * character constant, use two levels of macros.
++ */
++#define _POW10(exp) ((unsigned int)1e##exp)
++#define POW10(exp) _POW10(exp)
++
++struct uclamp_request {
++#define UCLAMP_PERCENT_SHIFT	2
++#define UCLAMP_PERCENT_SCALE	(100 * POW10(UCLAMP_PERCENT_SHIFT))
++	s64 percent;
++	u64 util;
++	int ret;
++};
++
++static inline struct uclamp_request
++capacity_from_percent(char *buf)
++{
++	struct uclamp_request req = {
++		.percent = UCLAMP_PERCENT_SCALE,
++		.util = SCHED_CAPACITY_SCALE,
++		.ret = 0,
++	};
++
++	buf = strim(buf);
++	if (strcmp(buf, "max")) {
++		req.ret = cgroup_parse_float(buf, UCLAMP_PERCENT_SHIFT,
++					     &req.percent);
++		if (req.ret)
++			return req;
++		if (req.percent > UCLAMP_PERCENT_SCALE) {
++			req.ret = -ERANGE;
++			return req;
++		}
++
++		req.util = req.percent << SCHED_CAPACITY_SHIFT;
++		req.util =
++			DIV_ROUND_CLOSEST_ULL(req.util, UCLAMP_PERCENT_SCALE);
++	}
++
++	return req;
++}
++
++static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
++				size_t nbytes, loff_t off,
++				enum uclamp_id clamp_id)
++{
++	struct uclamp_request req;
++	struct schedtune *st;
++
++	req = capacity_from_percent(buf);
++	if (req.ret)
++		return req.ret;
++
++	mutex_lock(&uclamp_mutex);
++	rcu_read_lock();
++
++	st = css_st(of_css(of));
++	if (st->uclamp_req[clamp_id].value != req.util)
++		uclamp_se_set(&st->uclamp_req[clamp_id], req.util, false);
++
++	/*
++	 * Because of not recoverable conversion rounding we keep track of the
++	 * exact requested value
++	 */
++	st->uclamp_pct[clamp_id] = req.percent;
++
++	/* Update effective clamps to track the most restrictive value */
++	cpu_util_update_eff(of_css(of));
++
++	rcu_read_unlock();
++	mutex_unlock(&uclamp_mutex);
++
++	return nbytes;
++}
++
++static ssize_t cpu_uclamp_min_write(struct kernfs_open_file *of,
++				    char *buf, size_t nbytes,
++				    loff_t off)
++{
++	return cpu_uclamp_write(of, buf, nbytes, off, UCLAMP_MIN);
++}
++
++static ssize_t cpu_uclamp_max_write(struct kernfs_open_file *of,
++				    char *buf, size_t nbytes,
++				    loff_t off)
++{
++	return cpu_uclamp_write(of, buf, nbytes, off, UCLAMP_MAX);
++}
++
++static inline void cpu_uclamp_print(struct seq_file *sf,
++				    enum uclamp_id clamp_id)
++{
++	struct schedtune *st;
++	u64 util_clamp;
++	u64 percent;
++	u32 rem;
++
++	rcu_read_lock();
++	st = css_st(seq_css(sf));
++	util_clamp = st->uclamp_req[clamp_id].value;
++	rcu_read_unlock();
++
++	if (util_clamp == SCHED_CAPACITY_SCALE) {
++		seq_puts(sf, "max\n");
++		return;
++	}
++
++	percent = st->uclamp_pct[clamp_id];
++	percent = div_u64_rem(percent, POW10(UCLAMP_PERCENT_SHIFT), &rem);
++	seq_printf(sf, "%llu.%0*u\n", percent, UCLAMP_PERCENT_SHIFT, rem);
++}
++
++static int cpu_uclamp_min_show(struct seq_file *sf, void *v)
++{
++	cpu_uclamp_print(sf, UCLAMP_MIN);
++	return 0;
++}
++
++static int cpu_uclamp_max_show(struct seq_file *sf, void *v)
++{
++	cpu_uclamp_print(sf, UCLAMP_MAX);
++	return 0;
++}
++#endif
++
+ static struct cftype files[] = {
+ 	{
+ 		.name = "boost",
+@@ -564,6 +811,20 @@ static struct cftype files[] = {
+ 		.read_u64 = prefer_idle_read,
+ 		.write_u64 = prefer_idle_write,
+ 	},
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++	{
++		.name = "uclamp.min",
++		.flags = CFTYPE_NOT_ON_ROOT,
++		.seq_show = cpu_uclamp_min_show,
++		.write = cpu_uclamp_min_write,
++	},
++	{
++		.name = "uclamp.max",
++		.flags = CFTYPE_NOT_ON_ROOT,
++		.seq_show = cpu_uclamp_max_show,
++		.write = cpu_uclamp_max_write,
++	},
++#endif
+ 	{ }	/* terminate */
+ };
+ 
+@@ -586,9 +847,13 @@ schedtune_boostgroup_init(struct schedtune *st, int idx)
+ 	st->idx = idx;
+ }
+ 
++
+ static struct cgroup_subsys_state *
+ schedtune_css_alloc(struct cgroup_subsys_state *parent_css)
+ {
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++	struct schedtune *parent = parent_css ? css_st(parent_css) : NULL;
++#endif
+ 	struct schedtune *st;
+ 	int idx;
+ 
+@@ -615,6 +880,10 @@ schedtune_css_alloc(struct cgroup_subsys_state *parent_css)
+ 	if (!st)
+ 		goto out;
+ 
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++	alloc_uclamp_sched_group(st, parent);
++#endif
++
+ 	/* Initialize per CPUs boost group support */
+ 	schedtune_boostgroup_init(st, idx);
+ 
+@@ -680,6 +949,77 @@ schedtune_init_cgroups(void)
+ 	schedtune_initialized = true;
+ }
+ 
++#ifdef CONFIG_SCHED_TUNE
++int prefer_idle_for_perf_idx(int idx, int prefer_idle)
++{
++	struct schedtune *ct = NULL;
++
++	if (!is_group_idx_valid(idx))
++		return -ERANGE;
++
++	ct = allocated_group[idx];
++
++	if (!ct)
++		return -EINVAL;
++
++	rcu_read_lock();
++	ct->prefer_idle = prefer_idle;
++	rcu_read_unlock();
++	return 0;
++}
++EXPORT_SYMBOL(prefer_idle_for_perf_idx);
++#endif
++
++#if defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_SCHED_TUNE)
++int uclamp_min_for_perf_idx(int idx, int min_value)
++{
++	struct schedtune *st;
++	struct cgroup_subsys_state *css;
++
++	s64 percent = min_value * UCLAMP_PERCENT_SCALE;
++
++	if (min_value > SCHED_CAPACITY_SCALE)
++		return -ERANGE;
++
++	if (!is_group_idx_valid(idx))
++		return -ERANGE;
++
++	st = allocated_group[idx];
++	if (!st)
++		return -EINVAL;
++
++	css = &st->css;
++
++	mutex_lock(&uclamp_mutex);
++	rcu_read_lock();
++
++	if (st->uclamp_req[UCLAMP_MIN].value != min_value)
++		uclamp_se_set(&st->uclamp_req[UCLAMP_MIN], min_value, false);
++
++	st->uclamp_pct[UCLAMP_MIN] = percent >> SCHED_CAPACITY_SHIFT;
++	cpu_util_update_eff(css);
++
++	rcu_read_unlock();
++	mutex_unlock(&uclamp_mutex);
++
++	return 0;
++
++}
++EXPORT_SYMBOL(uclamp_min_for_perf_idx);
++
++int uclamp_min_pct_for_perf_idx(int idx, int pct)
++{
++	unsigned int min_value;
++
++	if (pct < 0 || pct > 100)
++		return -ERANGE;
++
++	min_value = scale_from_percent(pct);
++	return uclamp_min_for_perf_idx(idx, min_value);
++}
++EXPORT_SYMBOL(uclamp_min_pct_for_perf_idx);
++#endif
++
+ /*
+  * Initialize the cgroup structures
+  */
+diff --git a/kernel/sched/tune.h b/kernel/sched/tune.h
+index b415fb7..547fa32 100644
+--- a/kernel/sched/tune.h
++++ b/kernel/sched/tune.h
+@@ -20,6 +20,15 @@ int schedtune_prefer_idle(struct task_struct *tsk);
+ void schedtune_enqueue_task(struct task_struct *p, int cpu);
+ void schedtune_dequeue_task(struct task_struct *p, int cpu);
+ 
++#ifdef CONFIG_UCLAMP_TASK_GROUP
++extern struct schedtune root_schedtune;
++struct uclamp_se
++uclamp_st_restrict(struct task_struct *p, enum uclamp_id clamp_id);
++
++void init_root_st_uclamp(int clamp_id);
++void uclamp_update_root_st(void);
++
++#endif
+ #else /* CONFIG_SCHED_TUNE */
+ 
+ #define schedtune_cpu_boost_with(cpu, p)  0
