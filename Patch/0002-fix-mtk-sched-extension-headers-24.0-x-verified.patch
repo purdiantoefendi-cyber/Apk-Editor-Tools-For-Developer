@@ -1,606 +1,200 @@
-diff --git a/include/linux/cpumask.h b/include/linux/cpumask.h
-index e446724..9a15c26 100644
---- a/include/linux/cpumask.h
-+++ b/include/linux/cpumask.h
-@@ -54,7 +54,7 @@ extern unsigned int nr_cpu_ids;
-  *     cpu_present_mask - has bit 'cpu' set iff cpu is populated
-  *     cpu_online_mask  - has bit 'cpu' set iff cpu available to scheduler
-  *     cpu_active_mask  - has bit 'cpu' set iff cpu available to migration
-- *
-+ *     cpu_isolated_mask    - has bit 'cpu' set iff cpu isolated
-  *  If !CONFIG_HOTPLUG_CPU, present == possible, and active == online.
-  *
-  *  The cpu_possible_mask is fixed at boot time, as the set of CPU id's
-@@ -90,11 +90,16 @@ extern struct cpumask __cpu_possible_mask;
- extern struct cpumask __cpu_online_mask;
- extern struct cpumask __cpu_present_mask;
- extern struct cpumask __cpu_active_mask;
-+#ifdef CONFIG_MTK_SCHED_EXTENSION
-+extern struct cpumask __cpu_isolated_mask;
-+#endif
- #define cpu_possible_mask ((const struct cpumask *)&__cpu_possible_mask)
- #define cpu_online_mask   ((const struct cpumask *)&__cpu_online_mask)
- #define cpu_present_mask  ((const struct cpumask *)&__cpu_present_mask)
- #define cpu_active_mask   ((const struct cpumask *)&__cpu_active_mask)
--
-+#ifdef CONFIG_MTK_SCHED_EXTENSION
-+#define cpu_isolated_mask   ((const struct cpumask *)&__cpu_isolated_mask)
-+#endif
- #if NR_CPUS > 1
- #define num_online_cpus()	cpumask_weight(cpu_online_mask)
- #define num_possible_cpus()	cpumask_weight(cpu_possible_mask)
-@@ -104,15 +109,24 @@ extern struct cpumask __cpu_active_mask;
- #define cpu_possible(cpu)	cpumask_test_cpu((cpu), cpu_possible_mask)
- #define cpu_present(cpu)	cpumask_test_cpu((cpu), cpu_present_mask)
- #define cpu_active(cpu)		cpumask_test_cpu((cpu), cpu_active_mask)
-+#ifdef CONFIG_MTK_SCHED_EXTENSION
-+#define cpu_isolated(cpu)	cpumask_test_cpu((cpu), cpu_isolated_mask)
-+#else
-+#define cpu_isolated(cpu)	(0)
-+#endif
- #else
- #define num_online_cpus()	1U
- #define num_possible_cpus()	1U
- #define num_present_cpus()	1U
- #define num_active_cpus()	1U
-+#ifdef CONFIG_MTK_SCHED_EXTENSION
-+#define num_isolated_cpus()	0U
-+#endif
- #define cpu_online(cpu)		((cpu) == 0)
- #define cpu_possible(cpu)	((cpu) == 0)
- #define cpu_present(cpu)	((cpu) == 0)
- #define cpu_active(cpu)		((cpu) == 0)
-+#define cpu_isolated(cpu)	(0)
- #endif
- 
- static inline void cpu_max_bits_warn(unsigned int cpu, unsigned int bits)
-@@ -777,7 +791,9 @@ extern const DECLARE_BITMAP(cpu_all_bits, NR_CPUS);
- #define for_each_possible_cpu(cpu) for_each_cpu((cpu), cpu_possible_mask)
- #define for_each_online_cpu(cpu)   for_each_cpu((cpu), cpu_online_mask)
- #define for_each_present_cpu(cpu)  for_each_cpu((cpu), cpu_present_mask)
--
-+#ifdef CONFIG_MTK_SCHED_EXTENSION
-+#define for_each_isolated_cpu(cpu) for_each_cpu((cpu), cpu_isolated_mask)
-+#endif
- /* Wrappers for arch boot code to manipulate normally-constant masks */
- void init_cpu_present(const struct cpumask *src);
- void init_cpu_possible(const struct cpumask *src);
-diff --git a/include/trace/events/eas_plus.h b/include/trace/events/eas_plus.h
-index 8160c56..4d90eac 100644
---- a/include/trace/events/eas_plus.h
-+++ b/include/trace/events/eas_plus.h
-@@ -4,6 +4,64 @@
-  */
- 
- #ifdef CONFIG_MTK_SCHED_EXTENSION
-+
-+TRACE_EVENT(sched_select_task_rq,
-+
-+	TP_PROTO(struct task_struct *tsk,
-+		int policy, int prev_cpu, int target_cpu,
-+		int task_util, int boost, bool prefer, int wake_flags),
-+
-+	TP_ARGS(tsk, policy, prev_cpu, target_cpu, task_util, boost,
-+		prefer, wake_flags),
-+
-+	TP_STRUCT__entry(
-+		__field(pid_t, pid)
-+		__field(int, policy)
-+		__field(int, prev_cpu)
-+		__field(int, target_cpu)
-+		__field(int, task_util)
-+		__field(int, boost)
-+		__field(long, task_mask)
-+		__field(bool, prefer)
-+#ifdef CONFIG_MTK_SCHED_CPU_PREFER
-+		__field(int, cpu_prefer)
-+#endif
-+		__field(int, wake_flags)
-+		),
-+
-+	TP_fast_assign(
-+		__entry->pid        = tsk->pid;
-+		__entry->policy     = policy;
-+		__entry->prev_cpu   = prev_cpu;
-+		__entry->target_cpu = target_cpu;
-+		__entry->task_util	= task_util;
-+		__entry->boost		= boost;
-+		__entry->task_mask	= tsk->cpus_allowed.bits[0];
-+		__entry->prefer		= prefer;
-+#ifdef CONFIG_MTK_SCHED_CPU_PREFER
-+		__entry->cpu_prefer = cpu_prefer(tsk);
-+#endif
-+		__entry->wake_flags	= wake_flags;
-+		),
-+
-+	TP_printk("pid=%4d policy=0x%08x pre-cpu=%d target=%d util=%d boost=%d mask=0x%lx prefer=%d cpu_prefer=%d flags=%d",
-+		__entry->pid,
-+		__entry->policy,
-+		__entry->prev_cpu,
-+		__entry->target_cpu,
-+		__entry->task_util,
-+		__entry->boost,
-+		__entry->task_mask,
-+		__entry->prefer,
-+#ifdef CONFIG_MTK_SCHED_CPU_PREFER
-+		__entry->cpu_prefer,
-+#else
-+		0,
-+#endif
-+		__entry->wake_flags)
-+
-+);
-+
- TRACE_EVENT(sched_compute_energy,
- 
- 	TP_PROTO(int dst_cpu, struct cpumask *pd_mask,
-@@ -106,4 +164,199 @@ TRACE_EVENT(sched_em_cpu_energy,
- 		__entry->sum_util,
- 		__entry->opp_cap)
- );
-+
-+
-+/*
-+ * Tracepoint for task migrations.
-+ */
-+TRACE_EVENT(sched_migrate,
-+
-+	TP_PROTO(struct task_struct *tsk, int src, int dest, int force),
-+
-+	TP_ARGS(tsk, src, dest, force),
-+
-+	TP_STRUCT__entry(
-+		__array(char, comm, TASK_COMM_LEN)
-+		__field(pid_t, pid)
-+		__field(int,  src)
-+		__field(int,  dest)
-+		__field(int,  force)
-+		),
-+
-+	TP_fast_assign(
-+		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
-+		__entry->pid   = tsk->pid;
-+		__entry->src  = src;
-+		__entry->dest  = dest;
-+		__entry->force = force;
-+		),
-+
-+	TP_printk("pid=%d comm=%s src=%d dest=%d force=%d",
-+		__entry->pid, __entry->comm,
-+		__entry->src, __entry->dest,
-+		__entry->force)
-+);
-+
-+#ifdef CONFIG_MTK_SCHED_CPU_PREFER
-+/*
-+ * Tracepoint for set task cpu prefer
-+ */
-+TRACE_EVENT(sched_set_cpuprefer,
-+
-+	TP_PROTO(struct task_struct *tsk),
-+
-+	TP_ARGS(tsk),
-+
-+	TP_STRUCT__entry(
-+		__array(char,  comm,   TASK_COMM_LEN)
-+		__field(pid_t, pid)
-+		__field(int,   cpu_prefer)
-+	),
-+
-+	TP_fast_assign(
-+		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
-+		__entry->pid            = tsk->pid;
-+		__entry->cpu_prefer     = tsk->cpu_prefer;
-+	),
-+
-+	TP_printk("pid=%d comm=%s cpu_prefer=%d",
-+		__entry->pid, __entry->comm, __entry->cpu_prefer)
-+);
-+#endif
-+
-+#ifdef CONFIG_MTK_SCHED_BIG_TASK_MIGRATE
-+/*
-+ * Tracepoint for big task migration
-+ */
-+TRACE_EVENT(sched_big_task_migration,
-+
-+	TP_PROTO(int pid, int src_cpu, int dst_cpu),
-+
-+	TP_ARGS(pid, src_cpu, dst_cpu),
-+
-+	TP_STRUCT__entry(
-+		__field(int, pid)
-+		__field(int, src_cpu)
-+		__field(int, dst_cpu)
-+	),
-+
-+	TP_fast_assign(
-+		__entry->pid		= pid;
-+		__entry->src_cpu	= src_cpu;
-+		__entry->dst_cpu	= dst_cpu;
-+	),
-+
-+	TP_printk("p->pid=%d src_cpu=%d dst_cpu=%d",
-+		__entry->pid, __entry->src_cpu, __entry->dst_cpu)
-+);
-+
-+/*
-+ * Tracepoint for big task rotation
-+ */
-+TRACE_EVENT(sched_big_task_rotation,
-+
-+	TP_PROTO(int src_cpu, int dst_cpu, int src_pid, int dst_pid,
-+		int fin, int set_uclamp),
-+
-+	TP_ARGS(src_cpu, dst_cpu, src_pid, dst_pid, fin, set_uclamp),
-+
-+	TP_STRUCT__entry(
-+		__field(int, src_cpu)
-+		__field(int, dst_cpu)
-+		__field(int, src_pid)
-+		__field(int, dst_pid)
-+		__field(int, fin)
-+		__field(int, set_uclamp)
-+	),
-+
-+	TP_fast_assign(
-+		__entry->src_cpu	= src_cpu;
-+		__entry->dst_cpu	= dst_cpu;
-+		__entry->src_pid	= src_pid;
-+		__entry->dst_pid	= dst_pid;
-+		__entry->fin		= fin;
-+		__entry->set_uclamp	= set_uclamp;
-+	),
-+
-+	TP_printk("src_cpu=%d dst_cpu=%d src_pid=%d dst_pid=%d fin=%d set=%d",
-+		__entry->src_cpu, __entry->dst_cpu,
-+		__entry->src_pid, __entry->dst_pid,
-+		__entry->fin, __entry->set_uclamp)
-+);
-+
-+TRACE_EVENT(sched_big_task_rotation_reset,
-+
-+	TP_PROTO(int set_uclamp),
-+
-+	TP_ARGS(set_uclamp),
-+
-+	TP_STRUCT__entry(
-+		__field(int, set_uclamp)
-+	),
-+
-+	TP_fast_assign(
-+		__entry->set_uclamp	= set_uclamp;
-+	),
-+
-+	TP_printk("set_uclamp=%d",
-+		__entry->set_uclamp)
-+);
-+#endif
-+/**
-+ * sched_isolate - called when cores are isolated/unisolated
-+ *
-+ * @acutal_mask: mask of cores actually isolated/unisolated
-+ * @req_mask: mask of cores requested isolated/unisolated
-+ * @online_mask: cpu online mask
-+ * @time: amount of time in us it took to isolate/unisolate
-+ * @isolate: 1 if isolating, 0 if unisolating
-+ *
-+ */
-+TRACE_EVENT(sched_isolate,
-+
-+	TP_PROTO(unsigned int requested_cpu, unsigned int isolated_cpus,
-+		 u64 start_time, unsigned char isolate),
-+
-+	TP_ARGS(requested_cpu, isolated_cpus, start_time, isolate),
-+
-+	TP_STRUCT__entry(
-+		__field(u32, requested_cpu)
-+		__field(u32, isolated_cpus)
-+		__field(u32, time)
-+		__field(unsigned char, isolate)
-+	),
-+
-+	TP_fast_assign(
-+		__entry->requested_cpu = requested_cpu;
-+		__entry->isolated_cpus = isolated_cpus;
-+		__entry->time = div64_u64(sched_clock() - start_time, 1000);
-+		__entry->isolate = isolate;
-+	),
-+
-+	TP_printk("iso cpu=%u cpus=0x%x time=%u us isolated=%d",
-+		  __entry->requested_cpu, __entry->isolated_cpus,
-+		  __entry->time, __entry->isolate)
-+);
- #endif /* CONFIG_MTK_SCHED_EXTENSION */
-+#ifdef CONFIG_MTK_TASK_TURBO
-+TRACE_EVENT(sched_set_user_nice,
-+	TP_PROTO(struct task_struct *task, int prio, int is_turbo),
-+	TP_ARGS(task, prio, is_turbo),
-+	TP_STRUCT__entry(
-+		__field(int, pid)
-+		__array(char, comm, TASK_COMM_LEN)
-+		__field(int, prio)
-+		__field(int, is_turbo)
-+	),
-+
-+	TP_fast_assign(
-+		memcpy(__entry->comm, task->comm, TASK_COMM_LEN);
-+		__entry->pid	  = task->pid;
-+		__entry->prio	  = prio;
-+		__entry->is_turbo = is_turbo;
-+	),
-+
-+	TP_printk("comm=%s pid=%d prio=%d is_turbo=%d",
-+		__entry->comm, __entry->pid, __entry->prio, __entry->is_turbo)
-+);
-+#endif
-diff --git a/include/trace/events/sched.h b/include/trace/events/sched.h
-index f702f36..2e64ac4 100644
---- a/include/trace/events/sched.h
-+++ b/include/trace/events/sched.h
-@@ -11,6 +11,7 @@
- #include <linux/binfmts.h>
- #include "eas_plus.h"
- 
-+
- /*
-  * Tracepoint for calling kthread_stop, performed to end a kthread:
-  */
-@@ -236,6 +237,12 @@ TRACE_EVENT(sched_switch,
- 		__array(	char,	next_comm,	TASK_COMM_LEN	)
- 		__field(	pid_t,	next_pid			)
- 		__field(	int,	next_prio			)
-+#if defined(CONFIG_MTK_SCHED_TRACERS) && defined(CONFIG_CGROUPS)
-+		__field(u64,	prev_cgrp_id)
-+		__field(u64,	next_cgrp_id)
-+		__field(u64,	prev_st_cgrp_id)
-+		__field(u64,	next_st_cgrp_id)
-+#endif
- 	),
- 
- 	TP_fast_assign(
-@@ -246,9 +253,45 @@ TRACE_EVENT(sched_switch,
- 		memcpy(__entry->prev_comm, prev->comm, TASK_COMM_LEN);
- 		__entry->next_pid	= next->pid;
- 		__entry->next_prio	= next->prio;
-+#if defined(CONFIG_MTK_SCHED_TRACERS) && defined(CONFIG_CGROUPS)
-+#ifdef CONFIG_CPUSETS
-+		__entry->prev_cgrp_id	= prev->cgroups->subsys[0]->cgroup->kn->id;
-+		__entry->next_cgrp_id	= next->cgroups->subsys[0]->cgroup->kn->id;
-+#else
-+		__entry->prev_cgrp_id	= 0;
-+		__entry->next_cgrp_id	= 0;
-+#endif
-+#ifdef CONFIG_SCHED_TUNE
-+		__entry->prev_st_cgrp_id = prev->cgroups->subsys[3]->cgroup->kn->id;
-+		__entry->next_st_cgrp_id = next->cgroups->subsys[3]->cgroup->kn->id;
-+#else
-+		__entry->prev_st_cgrp_id = 0;
-+		__entry->next_st_cgrp_id = 0;
-+#endif
-+#endif
- 		/* XXX SCHED_DEADLINE */
- 	),
- 
-+#if defined(CONFIG_MTK_SCHED_TRACERS) && defined(CONFIG_CGROUPS)
-+	TP_printk("prev_comm=%s prev_pid=%d prev_prio=%d prev_state=%s%s ==> next_comm=%s next_pid=%d next_prio=%d prev->cgrp=%llu next->cgrp=%llu prev->st=%llu next->st=%llu",
-+		__entry->prev_comm, __entry->prev_pid, __entry->prev_prio,
-+
-+		(__entry->prev_state & (TASK_REPORT_MAX - 1)) ?
-+		  __print_flags(__entry->prev_state & (TASK_REPORT_MAX - 1), "|",
-+				{ 0x01, "S" }, { 0x02, "D" }, { 0x04, "T" },
-+				{ 0x08, "t" }, { 0x10, "X" }, { 0x20, "Z" },
-+				{ 0x40, "P" }, { 0x80, "I" }) :
-+		  "R",
-+
-+		__entry->prev_state & TASK_REPORT_MAX ? "+" : "",
-+		__entry->next_comm, __entry->next_pid, __entry->next_prio
-+		, __entry->prev_cgrp_id
-+		, __entry->next_cgrp_id
-+		, __entry->prev_st_cgrp_id
-+		, __entry->next_st_cgrp_id
-+	)
-+
-+#else
- 	TP_printk("prev_comm=%s prev_pid=%d prev_prio=%d prev_state=%s%s ==> next_comm=%s next_pid=%d next_prio=%d",
- 		__entry->prev_comm, __entry->prev_pid, __entry->prev_prio,
- 
-@@ -266,6 +309,7 @@ TRACE_EVENT(sched_switch,
- 
- 		__entry->prev_state & TASK_REPORT_MAX ? "+" : "",
- 		__entry->next_comm, __entry->next_pid, __entry->next_prio)
-+#endif
- );
- 
- /*
-@@ -448,6 +492,28 @@ DECLARE_EVENT_CLASS(sched_stat_template,
- 			(unsigned long long)__entry->delay)
- );
- 
-+/*
-+ * Tracepoint for schedutil governor
-+ */
-+TRACE_EVENT(sched_util,
-+	TP_PROTO(int cid, unsigned int next_freq, u64 time),
-+	TP_ARGS(cid, next_freq, time),
-+	TP_STRUCT__entry(
-+		__field(int, cid)
-+		__field(unsigned int, next_freq)
-+		__field(u64, time)
-+	),
-+	TP_fast_assign(
-+		__entry->cid		= cid;
-+		__entry->next_freq	= next_freq;
-+		__entry->time		= time;
-+	),
-+	TP_printk("cid=%d next=%u last_freq_update_time=%lld",
-+		__entry->cid,
-+		__entry->next_freq,
-+		__entry->time
-+	)
-+);
- 
- /*
-  * Tracepoint for accounting wait time (time the task is runnable
-@@ -1114,6 +1180,38 @@ TRACE_EVENT(sched_overutilized,
- );
- 
- #endif /* CONFIG_SMP */
-+
-+#ifdef CONFIG_UCLAMP_TASK
-+
-+struct rq;
-+
-+TRACE_EVENT(schedutil_uclamp_util,
-+
-+	TP_PROTO(int cpu, unsigned long util),
-+
-+	TP_ARGS(cpu, util),
-+
-+	TP_STRUCT__entry(
-+		__field(int,		cpu)
-+		__field(unsigned long,	util)
-+		__field(unsigned int,	util_min)
-+		__field(unsigned int,	util_max)
-+	),
-+
-+	TP_fast_assign(
-+		__entry->cpu			= cpu;
-+		__entry->util		= util;
-+		__entry->util_min	= uclamp_value(cpu, UCLAMP_MIN);
-+		__entry->util_max	= uclamp_value(cpu, UCLAMP_MAX);
-+	),
-+
-+	TP_printk("cpu=%d util=%lu util_min=%u util_max=%u",
-+		  __entry->cpu,
-+		  __entry->util,
-+		  __entry->util_min,
-+		  __entry->util_max)
-+);
-+#endif /* CONFIG_UCLAMP_TASK */
- #endif /* _TRACE_SCHED_H */
- 
- /* This part must be outside protection */
-
-diff --git a/drivers/misc/mediatek/base/power/qos/Makefile b/drivers/misc/mediatek/base/power/qos/Makefile
---- a/drivers/misc/mediatek/base/power/qos/Makefile
-+++ b/drivers/misc/mediatek/base/power/qos/Makefile
-@@ -42,10 +42,10 @@ endif
- 
- ifeq ($(CONFIG_MACH_MT6877),y)
- ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/qos/mt6877
- else ifeq($(CONFIG_MACH_MT6781),y)
- ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/qos/$(MTK_PLATFORM)/
- else
--ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/qos/$(CONFIG_MTK_PLATFORM)
-+ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/qos/$(MTK_PLATFORM)/
- endif
- 
- obj-y += mtk_qos_main.o mtk_qos_bound.o mtk_qos_sram.o  mtk_qos_sysfs.o
-diff --git a/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_bound.h b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_bound.h
+diff --git a/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_ipi.h b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_ipi.h
 new file mode 100644
 --- /dev/null
-+++ b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_bound.h
-@@ -0,0 +1,102 @@
++++ b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_ipi.h
+@@ -0,0 +1,103 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Copyright (c) 2019 MediaTek Inc.
 +*/
 +
-+#ifndef __MTK_QOS_BOUND_H__
-+#define __MTK_QOS_BOUND_H__
++#ifndef __MTK_QOS_IPI_H__
++#define __MTK_QOS_IPI_H__
 +
-+#define QOS_BOUND_BUF_SIZE		64
++enum {
++	QOS_IPI_QOS_ENABLE,
++	QOS_IPI_DVFSRC_ENABLE,
++	QOS_IPI_OPP_TABLE,
++	QOS_IPI_VCORE_OPP,
++	QOS_IPI_DDR_OPP,
++	QOS_IPI_SWPM_INIT,
++	QOS_IPI_UPOWER_DATA_TRANSFER,
++	QOS_IPI_UPOWER_DUMP_TABLE,
++	QOS_IPI_GET_GPU_BW,
++	QOS_IPI_SWPM_ENABLE,
++	QOS_IPI_QOS_BOUND,
++	QOS_IPI_QOS_BOUND_ENABLE,
++	QOS_IPI_QOS_BOUND_STRESS_ENABLE,
++	QOS_IPI_SMI_MET_MON,
++	QOS_IPI_SETUP_GPU_INFO,
++	QOS_IPI_SWPM_SET_UPDATE_CNT,
++	QOS_IPI_QOS_SHARE_INIT,
 +
-+#define QOS_BOUND_BW_FREE		0x1
-+#define QOS_BOUND_BW_CONGESTIVE		0x2
-+#define QOS_BOUND_BW_FULL		0x4
-+
-+#define QOS_BOUND_BW_CONGESTIVE_PCT	70
-+#define QOS_BOUND_BW_FULL_PCT		95
-+
-+#define QOS_BOUND_EMI_CH		2
-+
-+enum qos_emibm_type {
-+	QOS_EMIBM_TOTAL,
-+	QOS_EMIBM_CPU,
-+	QOS_EMIBM_GPU,
-+	QOS_EMIBM_MM,
-+	QOS_EMIBM_MD,
-+
-+	NR_QOS_EMIBM_TYPE
-+};
-+enum qos_smibm_type {
-+	QOS_SMIBM_VENC,
-+	QOS_SMIBM_CAM,
-+	QOS_SMIBM_IMG,
-+	QOS_SMIBM_MDP,
-+	QOS_SMIBM_GPU,
-+	QOS_SMIBM_APU,
-+	QOS_SMIBM_VPU0,
-+	QOS_SMIBM_VPU1,
-+	QOS_SMIBM_MDLA,
-+
-+	NR_QOS_SMIBM_TYPE
++	NR_QOS_IPI,
 +};
 +
-+enum qos_lat_type {
-+	QOS_LAT_CPU,
-+	QOS_LAT_VPU0,
-+	QOS_LAT_VPU1,
-+	QOS_LAT_MDLA,
-+
-+	NR_QOS_LAT_TYPE
-+};
-+
-+struct qos_bound_stat {
-+	unsigned short num;
-+	unsigned short event;
-+	unsigned short emibw_mon[NR_QOS_EMIBM_TYPE];
-+	unsigned short emibw_req[NR_QOS_EMIBM_TYPE];
-+	unsigned short smibw_mon[NR_QOS_SMIBM_TYPE];
-+	unsigned short smibw_req[NR_QOS_SMIBM_TYPE];
-+	unsigned short lat_mon[NR_QOS_LAT_TYPE];
-+};
-+
-+struct qos_bound {
-+	unsigned short idx;
-+	unsigned short state;
-+	struct qos_bound_stat stats[QOS_BOUND_BUF_SIZE];
++struct qos_ipi_data {
++	unsigned int cmd;
++	union {
++		struct {
++			unsigned int dvfsrc_en;
++		} dvfsrc_enable;
++		struct {
++			unsigned int vcore_dvfs_opp;
++			unsigned int vcore_uv;
++			unsigned int ddr_khz;
++		} opp_table;
++		struct {
++			unsigned int vcore_dvfs_opp;
++			unsigned int vcore_opp;
++		} vcore_opp;
++		struct {
++			unsigned int vcore_dvfs_opp;
++			unsigned int ddr_opp;
++		} ddr_opp;
++		struct {
++			unsigned int dram_addr;
++			unsigned int dram_size;
++			unsigned int dram_ch_num;
++		} swpm_init;
++		struct {
++			unsigned int type;
++			unsigned int enable;
++		} swpm_enable;
++		struct {
++			unsigned int type;
++			unsigned int cnt;
++		} swpm_set_update_cnt;
++		struct {
++			unsigned int arg[3];
++		} upower_data;
++		struct {
++			unsigned int state;
++		} qos_bound;
++		struct {
++			unsigned int enable;
++		} qos_bound_enable;
++		struct {
++			unsigned int enable;
++		} qos_bound_stress_enable;
++		struct {
++			uint16_t ena;
++			uint16_t enc[4];
++		} smi_met_mon;
++		struct {
++			unsigned int addr;
++			unsigned int addr_hi;
++			unsigned int size;
++		} gpu_info;
++		struct {
++			unsigned int dram_addr;
++			unsigned int dram_size;
++		} qos_share_init;
++		struct {
++			unsigned int arg[5];
++		} max;
++	} u;
 +};
 +
 +#ifdef CONFIG_MTK_QOS_FRAMEWORK
-+extern void qos_bound_init(void);
-+extern struct qos_bound *get_qos_bound(void);
-+extern int get_qos_bound_bw_threshold(int state);
-+extern unsigned short get_qos_bound_idx(void);
-+extern int register_qos_notifier(struct notifier_block *nb);
-+extern int unregister_qos_notifier(struct notifier_block *nb);
-+extern int qos_notifier_call_chain(unsigned long val, void *v);
-+extern int is_qos_bound_enabled(void);
-+extern void qos_bound_enable(int enable);
-+extern int is_qos_bound_stress_enabled(void);
-+extern void qos_bound_stress_enable(int enable);
-+extern int is_qos_bound_log_enabled(void);
-+extern void qos_bound_log_enable(int enable);
-+extern unsigned int get_qos_bound_count(void);
-+extern unsigned int *get_qos_bound_buf(void);
++extern void qos_ipi_init(void);
++extern void qos_ipi_recv_init(void);
++extern int qos_ipi_to_sspm_command(void *buffer, int slot);
 +#else
-+__weak void qos_bound_init(void) { }
-+__weak struct qos_bound *get_qos_bound(void) { return NULL; }
-+__weak int get_qos_bound_bw_threshold(int state) { return 0; }
-+__weak unsigned short get_qos_bound_idx(void) { return 0; }
-+__weak int register_qos_notifier(struct notifier_block *nb) { return 0; }
-+__weak int unregister_qos_notifier(struct notifier_block *nb) { return 0; }
-+__weak int qos_notifier_call_chain(unsigned long val, void *v) { return 0; }
-+__weak int is_qos_bound_enabled(void) { return 0; }
-+__weak void qos_bound_enable(int enable) { }
-+__weak int is_qos_bound_stress_enabled(void) { return 0; }
-+__weak void qos_bound_stress_enable(int enable) { }
-+__weak int is_qos_bound_log_enabled(void) { return 0; }
-+__weak void qos_bound_log_enable(int enable) { }
-+__weak unsigned int get_qos_bound_count(void) { return 0; }
-+__weak unsigned int *get_qos_bound_buf(void) { return NULL; }
++__weak void qos_ipi_init(void) { }
++__weak void qos_ipi_recv_init(void) { }
++__weak int qos_ipi_to_sspm_command(void *buffer, int slot) { return 0; }
 +#endif
++#endif
+diff --git a/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sram.h b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sram.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sram.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++*/
 +
++#ifndef __MTK_QOS_SRAM_H__
++#define __MTK_QOS_SRAM_H__
++
++#define QOS_DEBUG_0			0x0
++#define QOS_DEBUG_1			0x4
++#define QOS_DEBUG_2			0x8
++#define QOS_DEBUG_3			0xC
++#define QOS_DEBUG_4			0x10
++#define MM_SMI_VENC			0x20
++#define MM_SMI_CAM			0x24
++#define MM_SMI_IMG			0x28
++#define MM_SMI_MDP			0x2C
++#define MM_SMI_CLK			0x30
++#define MM_SMI_CLR			0x34
++#define MM_SMI_EXE			0x38
++#define MM_SMI_DUMP			0x3C
++#define CM_DDR_HISTORY			0x40
++#define APU_CLK				0x48
++#define APU_BW_NORD			0x4C
++
++#define DVFSRC_TIMESTAMP_OFFSET		0x50
++#define CM_STALL_RATIO_OFFSET		0x60
++#define QOS_SRAM_MAX_SIZE		0x80
++
++extern u32 qos_sram_read(u32 offset);
++extern void qos_sram_write(u32 offset, u32 val);
++extern void qos_sram_init(void __iomem *regs);
++
++#endif
+diff --git a/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sysfs.h b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sysfs.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_sysfs.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++*/
++
++#ifndef __MTK_QOS_SYSFS_H__
++#define __MTK_QOS_SYSFS_H__
++
++extern int qos_add_interface(struct device *dev);
++extern void qos_remove_interface(struct device *dev);
++
++#endif
+diff --git a/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_share.h b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_share.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/mediatek/base/power/qos/mt6768/mtk_qos_share.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2019 MediaTek Inc.
++*/
++
++#ifndef __MTK_QOS_SHARE_H__
++#define __MTK_QOS_SHARE_H__
++
++#define HIST_NUM 8
++#define BW_TYPE  4
++
++struct qos_rec_data {
++	/* 32 bytes */
++	unsigned int rec_version;
++	unsigned int reserved[7];
++
++	/* 4 + (8 * 4  * 4) * 2 = 260 bytes */
++	unsigned int current_hist;
++	unsigned int bw_hist[HIST_NUM][BW_TYPE];
++	unsigned int data_bw_hist[HIST_NUM][BW_TYPE];
++
++	/* remaining size = 3804 bytes */
++};
++
++extern int qos_init_rec_share(void);
++extern unsigned int qos_rec_get_hist_bw(unsigned int idx,
++										unsigned int type);
++extern unsigned int qos_rec_get_hist_data_bw(unsigned int idx,
++										unsigned int type);
++extern unsigned int qos_rec_get_hist_idx(void);
 +#endif
