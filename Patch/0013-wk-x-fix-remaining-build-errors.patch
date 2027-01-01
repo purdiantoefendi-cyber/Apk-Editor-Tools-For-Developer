@@ -1,0 +1,3575 @@
+diff --git a/block/bio.c b/block/bio.c
+index 81a4426d2..ab743204c 100644
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -1986,12 +1986,14 @@ EXPORT_SYMBOL(bioset_init_from_src);
+ int bio_associate_blkcg_from_page(struct bio *bio, struct page *page)
+ {
+ 	struct cgroup_subsys_state *blkcg_css;
++	struct mem_cgroup *memcg;
+ 
+ 	if (unlikely(bio->bi_css))
+ 		return -EBUSY;
+-	if (!page->mem_cgroup)
++	memcg = page_memcg(page);
++	if (!memcg)
+ 		return 0;
+-	blkcg_css = cgroup_get_e_css(page->mem_cgroup->css.cgroup,
++	blkcg_css = cgroup_get_e_css(memcg->css.cgroup,
+ 				     &io_cgrp_subsys);
+ 	bio->bi_css = blkcg_css;
+ 	return 0;
+diff --git a/block/blk-core.c b/block/blk-core.c
+index 53367bec7..ee7bbb520 100644
+--- a/block/blk-core.c
++++ b/block/blk-core.c
+@@ -45,7 +45,6 @@
+ #include "blk-mq.h"
+ #include "blk-mq-sched.h"
+ #include "blk-rq-qos.h"
+-#include "mtk_mmc_block.h"
+ 
+ #ifdef CONFIG_DEBUG_FS
+ struct dentry *blk_debugfs_root;
+@@ -414,7 +413,7 @@ void blk_sync_queue(struct request_queue *q)
+ 	if (q->mq_ops) {
+ 		struct blk_mq_hw_ctx *hctx;
+ 		int i;
+-		mt_bio_queue_free(current);
++
+ 		queue_for_each_hw_ctx(q, hctx, i)
+ 			cancel_delayed_work_sync(&hctx->run_work);
+ 	} else {
+@@ -1037,10 +1036,6 @@ struct request_queue *blk_alloc_queue_node(gfp_t gfp_mask, int node_id,
+ 	if (!q->stats)
+ 		goto fail_stats;
+ 
+-	q->backing_dev_info->ra_pages =
+-			(VM_MAX_READAHEAD * 1024) / PAGE_SIZE;
+-	q->backing_dev_info->io_pages =
+-			(VM_MAX_READAHEAD * 1024) / PAGE_SIZE;
+ 	q->backing_dev_info->capabilities = BDI_CAP_CGROUP_WRITEBACK;
+ 	q->backing_dev_info->name = "block";
+ 	q->node = node_id;
+diff --git a/fs/attr.c b/fs/attr.c
+index 90c8f5ce8..f064f08f5 100644
+--- a/fs/attr.c
++++ b/fs/attr.c
+@@ -225,7 +225,7 @@ EXPORT_SYMBOL(setattr_copy);
+  * the file open for write, as there can be no conflicting delegation in
+  * that case.
+  */
+-int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr * attr, struct inode **delegated_inode)
++int notify_change(struct dentry * dentry, struct iattr * attr, struct inode **delegated_inode)
+ {
+ 	struct inode *inode = dentry->d_inode;
+ 	umode_t mode = inode->i_mode;
+@@ -249,7 +249,7 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr *
+ 			return -EPERM;
+ 
+ 		if (!inode_owner_or_capable(inode)) {
+-			error = inode_permission2(mnt, inode, MAY_WRITE);
++			error = inode_permission(inode, MAY_WRITE);
+ 			if (error)
+ 				return error;
+ 		}
+@@ -348,9 +348,7 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr *
+ 	if (error)
+ 		return error;
+ 
+-	if (mnt && inode->i_op->setattr2)
+-		error = inode->i_op->setattr2(mnt, dentry, attr);
+-	else if (inode->i_op->setattr)
++	if (inode->i_op->setattr)
+ 		error = inode->i_op->setattr(dentry, attr);
+ 	else
+ 		error = simple_setattr(dentry, attr);
+@@ -363,10 +361,4 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr *
+ 
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(notify_change2);
+-
+-int notify_change(struct dentry * dentry, struct iattr * attr, struct inode **delegated_inode)
+-{
+-	return notify_change2(NULL, dentry, attr, delegated_inode);
+-}
+ EXPORT_SYMBOL(notify_change);
+diff --git a/fs/buffer.c b/fs/buffer.c
+index 160fe4163..ec33d2af4 100644
+--- a/fs/buffer.c
++++ b/fs/buffer.c
+@@ -632,7 +632,7 @@ int __set_page_dirty_buffers(struct page *page)
+ 		} while (bh != head);
+ 	}
+ 	/*
+-	 * Lock out page->mem_cgroup migration to keep PageDirty
++	 * Lock out page's memcg migration to keep PageDirty
+ 	 * synchronized with per-memcg dirty page counters.
+ 	 */
+ 	lock_page_memcg(page);
+@@ -817,13 +817,13 @@ struct buffer_head *alloc_page_buffers(struct page *page, unsigned long size,
+ 	struct buffer_head *bh, *head;
+ 	gfp_t gfp = GFP_NOFS | __GFP_ACCOUNT;
+ 	long offset;
+-	struct mem_cgroup *memcg;
++	struct mem_cgroup *memcg, *old_memcg;
+ 
+ 	if (retry)
+ 		gfp |= __GFP_NOFAIL;
+ 
+ 	memcg = get_mem_cgroup_from_page(page);
+-	memalloc_use_memcg(memcg);
++	old_memcg = set_active_memcg(memcg);
+ 
+ 	head = NULL;
+ 	offset = PAGE_SIZE;
+@@ -842,7 +842,7 @@ struct buffer_head *alloc_page_buffers(struct page *page, unsigned long size,
+ 		set_bh_page(bh, page, offset);
+ 	}
+ out:
+-	memalloc_unuse_memcg();
++	set_active_memcg(old_memcg);
+ 	mem_cgroup_put(memcg);
+ 	return head;
+ /*
+diff --git a/fs/coredump.c b/fs/coredump.c
+index 1967c397c..d55de1d92 100644
+--- a/fs/coredump.c
++++ b/fs/coredump.c
+@@ -811,7 +811,7 @@ void do_coredump(const siginfo_t *siginfo)
+ 			goto close_fail;
+ 		if (!(cprm.file->f_mode & FMODE_CAN_WRITE))
+ 			goto close_fail;
+-		if (do_truncate2(cprm.file->f_path.mnt, cprm.file->f_path.dentry, 0, 0, cprm.file))
++		if (do_truncate(cprm.file->f_path.dentry, 0, 0, cprm.file))
+ 			goto close_fail;
+ 	}
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+index eef71a9c3..433ef13b0 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -815,7 +815,7 @@ int transfer_args_to_stack(struct linux_binprm *bprm,
+ 	stop = bprm->p >> PAGE_SHIFT;
+ 	sp = *sp_location;
+ 
+-	for (index = MAX_ARG_PAGES - 1; index >= stop; index--) {
++	for (index = MAX_ARG_PAGES; index-- > stop; ) {
+ 		unsigned int offset = index == stop ? bprm->p & ~PAGE_MASK : 0;
+ 		char *src = kmap(bprm->page[index]) + offset;
+ 		sp -= PAGE_SIZE - offset;
+@@ -1037,7 +1037,6 @@ static int exec_mmap(struct mm_struct *mm)
+ 	active_mm = tsk->active_mm;
+ 	tsk->active_mm = mm;
+ 	tsk->mm = mm;
+-	lru_gen_add_mm(mm);
+ 	/*
+ 	 * This prevents preemption while active_mm is being loaded and
+ 	 * it and mm are being updated, which could cause problems for
+@@ -1329,7 +1328,7 @@ EXPORT_SYMBOL(flush_old_exec);
+ void would_dump(struct linux_binprm *bprm, struct file *file)
+ {
+ 	struct inode *inode = file_inode(file);
+-	if (inode_permission2(file->f_path.mnt, inode, MAY_READ) < 0) {
++	if (inode_permission(inode, MAY_READ) < 0) {
+ 		struct user_namespace *old, *user_ns;
+ 		bprm->interp_flags |= BINPRM_FLAGS_ENFORCE_NONDUMP;
+ 
+diff --git a/fs/inode.c b/fs/inode.c
+index f3f443aee..cf74b7039 100644
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -362,7 +362,7 @@ EXPORT_SYMBOL(inc_nlink);
+ 
+ static void __address_space_init_once(struct address_space *mapping)
+ {
+-	INIT_RADIX_TREE(&mapping->i_pages, GFP_ATOMIC | __GFP_ACCOUNT);
++	xa_init_flags(&mapping->i_pages, XA_FLAGS_LOCK_IRQ | XA_FLAGS_ACCOUNT);
+ 	init_rwsem(&mapping->i_mmap_rwsem);
+ 	INIT_LIST_HEAD(&mapping->private_list);
+ 	spin_lock_init(&mapping->private_lock);
+@@ -1818,7 +1818,7 @@ int dentry_needs_remove_privs(struct dentry *dentry)
+ 	return mask;
+ }
+ 
+-static int __remove_privs(struct vfsmount *mnt, struct dentry *dentry, int kill)
++static int __remove_privs(struct dentry *dentry, int kill)
+ {
+ 	struct iattr newattrs;
+ 
+@@ -1827,7 +1827,7 @@ static int __remove_privs(struct vfsmount *mnt, struct dentry *dentry, int kill)
+ 	 * Note we call this on write, so notify_change will not
+ 	 * encounter any conflicting delegations:
+ 	 */
+-	return notify_change2(mnt, dentry, &newattrs, NULL);
++	return notify_change(dentry, &newattrs, NULL);
+ }
+ 
+ /*
+@@ -1854,7 +1854,7 @@ int file_remove_privs(struct file *file)
+ 	if (kill < 0)
+ 		return kill;
+ 	if (kill)
+-		error = __remove_privs(file->f_path.mnt, dentry, kill);
++		error = __remove_privs(dentry, kill);
+ 	if (!error)
+ 		inode_has_no_xattr(inode);
+ 
+@@ -1910,6 +1910,26 @@ int file_update_time(struct file *file)
+ }
+ EXPORT_SYMBOL(file_update_time);
+ 
++/* Caller must hold the file's inode lock */
++int file_modified(struct file *file)
++{
++	int err;
++
++	/*
++	 * Clear the security bits if the process is not being run by root.
++	 * This keeps people from modifying setuid and setgid binaries.
++	 */
++	err = file_remove_privs(file);
++	if (err)
++		return err;
++
++	if (unlikely(file->f_mode & FMODE_NOCMTIME))
++		return 0;
++
++	return file_update_time(file);
++}
++EXPORT_SYMBOL(file_modified);
++
+ int inode_needs_sync(struct inode *inode)
+ {
+ 	if (IS_SYNC(inode))
+diff --git a/fs/namei.c b/fs/namei.c
+index 2adc9a731..37a670de3 100644
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -393,11 +393,9 @@ EXPORT_SYMBOL(generic_permission);
+  * flag in inode->i_opflags, that says "this has not special
+  * permission function, use the fast case".
+  */
+-static inline int do_inode_permission(struct vfsmount *mnt, struct inode *inode, int mask)
++static inline int do_inode_permission(struct inode *inode, int mask)
+ {
+ 	if (unlikely(!(inode->i_opflags & IOP_FASTPERM))) {
+-		if (likely(mnt && inode->i_op->permission2))
+-			return inode->i_op->permission2(mnt, inode, mask);
+ 		if (likely(inode->i_op->permission))
+ 			return inode->i_op->permission(inode, mask);
+ 
+@@ -430,8 +428,7 @@ static int sb_permission(struct super_block *sb, struct inode *inode, int mask)
+ }
+ 
+ /**
+- * inode_permission2 - Check for access rights to a given inode
+- * @mnt:
++ * inode_permission - Check for access rights to a given inode
+  * @inode: Inode to check permission on
+  * @mask: Right to check for (%MAY_READ, %MAY_WRITE, %MAY_EXEC)
+  *
+@@ -441,7 +438,7 @@ static int sb_permission(struct super_block *sb, struct inode *inode, int mask)
+  *
+  * When checking for MAY_APPEND, MAY_WRITE must also be set in @mask.
+  */
+-int inode_permission2(struct vfsmount *mnt, struct inode *inode, int mask)
++int inode_permission(struct inode *inode, int mask)
+ {
+ 	int retval;
+ 
+@@ -465,7 +462,7 @@ int inode_permission2(struct vfsmount *mnt, struct inode *inode, int mask)
+ 			return -EACCES;
+ 	}
+ 
+-	retval = do_inode_permission(mnt, inode, mask);
++	retval = do_inode_permission(inode, mask);
+ 	if (retval)
+ 		return retval;
+ 
+@@ -473,14 +470,7 @@ int inode_permission2(struct vfsmount *mnt, struct inode *inode, int mask)
+ 	if (retval)
+ 		return retval;
+ 
+-	retval = security_inode_permission(inode, mask);
+-	return retval;
+-}
+-EXPORT_SYMBOL_GPL(inode_permission2);
+-
+-int inode_permission(struct inode *inode, int mask)
+-{
+-	return inode_permission2(NULL, inode, mask);
++	return security_inode_permission(inode, mask);
+ }
+ EXPORT_SYMBOL(inode_permission);
+ 
+@@ -1895,13 +1885,13 @@ static struct dentry *lookup_slow(const struct qstr *name,
+ static inline int may_lookup(struct nameidata *nd)
+ {
+ 	if (nd->flags & LOOKUP_RCU) {
+-		int err = inode_permission2(nd->path.mnt, nd->inode, MAY_EXEC|MAY_NOT_BLOCK);
++		int err = inode_permission(nd->inode, MAY_EXEC|MAY_NOT_BLOCK);
+ 		if (err != -ECHILD)
+ 			return err;
+ 		if (unlazy_walk(nd))
+ 			return -ECHILD;
+ 	}
+-	return inode_permission2(nd->path.mnt, nd->inode, MAY_EXEC);
++	return inode_permission(nd->inode, MAY_EXEC);
+ }
+ 
+ static inline int handle_dots(struct nameidata *nd, int type)
+@@ -2676,8 +2666,8 @@ int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt,
+ }
+ EXPORT_SYMBOL(vfs_path_lookup);
+ 
+-static int lookup_one_len_common(const char *name, struct vfsmount *mnt,
+-				 struct dentry *base, int len, struct qstr *this)
++static int lookup_one_len_common(const char *name, struct dentry *base,
++				 int len, struct qstr *this)
+ {
+ 	this->name = name;
+ 	this->len = len;
+@@ -2705,7 +2695,7 @@ static int lookup_one_len_common(const char *name, struct vfsmount *mnt,
+ 			return err;
+ 	}
+ 
+-	return inode_permission2(mnt, base->d_inode, MAY_EXEC);
++	return inode_permission(base->d_inode, MAY_EXEC);
+ }
+ 
+ /**
+@@ -2729,7 +2719,7 @@ struct dentry *try_lookup_one_len(const char *name, struct dentry *base, int len
+ 
+ 	WARN_ON_ONCE(!inode_is_locked(base->d_inode));
+ 
+-	err = lookup_one_len_common(name, NULL, base, len, &this);
++	err = lookup_one_len_common(name, base, len, &this);
+ 	if (err)
+ 		return ERR_PTR(err);
+ 
+@@ -2748,7 +2738,7 @@ EXPORT_SYMBOL(try_lookup_one_len);
+  *
+  * The caller must hold base->i_mutex.
+  */
+-struct dentry *lookup_one_len2(const char *name, struct vfsmount *mnt, struct dentry *base, int len)
++struct dentry *lookup_one_len(const char *name, struct dentry *base, int len)
+ {
+ 	struct dentry *dentry;
+ 	struct qstr this;
+@@ -2756,19 +2746,13 @@ struct dentry *lookup_one_len2(const char *name, struct vfsmount *mnt, struct de
+ 
+ 	WARN_ON_ONCE(!inode_is_locked(base->d_inode));
+ 
+-	err = lookup_one_len_common(name, mnt, base, len, &this);
++	err = lookup_one_len_common(name, base, len, &this);
+ 	if (err)
+ 		return ERR_PTR(err);
+ 
+ 	dentry = lookup_dcache(&this, base, 0);
+ 	return dentry ? dentry : __lookup_slow(&this, base, 0);
+ }
+-EXPORT_SYMBOL_GPL(lookup_one_len2);
+-
+-struct dentry *lookup_one_len(const char *name, struct dentry *base, int len)
+-{
+-	return lookup_one_len2(name, NULL, base, len);
+-}
+ EXPORT_SYMBOL(lookup_one_len);
+ 
+ /**
+@@ -2790,7 +2774,7 @@ struct dentry *lookup_one_len_unlocked(const char *name,
+ 	int err;
+ 	struct dentry *ret;
+ 
+-	err = lookup_one_len_common(name, NULL, base, len, &this);
++	err = lookup_one_len_common(name, base, len, &this);
+ 	if (err)
+ 		return ERR_PTR(err);
+ 
+@@ -3034,7 +3018,7 @@ EXPORT_SYMBOL(__check_sticky);
+  * 11. We don't allow removal of NFS sillyrenamed files; it's handled by
+  *     nfs_async_unlink().
+  */
+-static int may_delete(struct vfsmount *mnt, struct inode *dir, struct dentry *victim, bool isdir)
++static int may_delete(struct inode *dir, struct dentry *victim, bool isdir)
+ {
+ 	struct inode *inode = d_backing_inode(victim);
+ 	int error;
+@@ -3051,7 +3035,7 @@ static int may_delete(struct vfsmount *mnt, struct inode *dir, struct dentry *vi
+ 
+ 	audit_inode_child(dir, victim, AUDIT_TYPE_CHILD_DELETE);
+ 
+-	error = inode_permission2(mnt, dir, MAY_WRITE | MAY_EXEC);
++	error = inode_permission(dir, MAY_WRITE | MAY_EXEC);
+ 	if (error)
+ 		return error;
+ 	if (IS_APPEND(dir))
+@@ -3083,7 +3067,7 @@ static int may_delete(struct vfsmount *mnt, struct inode *dir, struct dentry *vi
+  *  4. We should have write and exec permissions on dir
+  *  5. We can't do it if dir is immutable (done in permission())
+  */
+-static inline int may_create(struct vfsmount *mnt, struct inode *dir, struct dentry *child)
++static inline int may_create(struct inode *dir, struct dentry *child)
+ {
+ 	struct user_namespace *s_user_ns;
+ 	audit_inode_child(dir, child, AUDIT_TYPE_CHILD_CREATE);
+@@ -3095,7 +3079,7 @@ static inline int may_create(struct vfsmount *mnt, struct inode *dir, struct den
+ 	if (!kuid_has_mapping(s_user_ns, current_fsuid()) ||
+ 	    !kgid_has_mapping(s_user_ns, current_fsgid()))
+ 		return -EOVERFLOW;
+-	return inode_permission2(mnt, dir, MAY_WRITE | MAY_EXEC);
++	return inode_permission(dir, MAY_WRITE | MAY_EXEC);
+ }
+ 
+ /*
+@@ -3142,10 +3126,10 @@ void unlock_rename(struct dentry *p1, struct dentry *p2)
+ }
+ EXPORT_SYMBOL(unlock_rename);
+ 
+-int vfs_create2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry,
+-		umode_t mode, bool want_excl)
++int vfs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
++		bool want_excl)
+ {
+-	int error = may_create(mnt, dir, dentry);
++	int error = may_create(dir, dentry);
+ 	if (error)
+ 		return error;
+ 
+@@ -3161,21 +3145,14 @@ int vfs_create2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry,
+ 		fsnotify_create(dir, dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_create2);
+-
+-int vfs_create(struct inode *dir, struct dentry *dentry, umode_t mode,
+-		bool want_excl)
+-{
+-	return vfs_create2(NULL, dir, dentry, mode, want_excl);
+-}
+ EXPORT_SYMBOL(vfs_create);
+ 
+-int vfs_mkobj2(struct vfsmount *mnt, struct dentry *dentry, umode_t mode,
++int vfs_mkobj(struct dentry *dentry, umode_t mode,
+ 		int (*f)(struct dentry *, umode_t, void *),
+ 		void *arg)
+ {
+ 	struct inode *dir = dentry->d_parent->d_inode;
+-	int error = may_create(mnt, dir, dentry);
++	int error = may_create(dir, dentry);
+ 	if (error)
+ 		return error;
+ 
+@@ -3189,15 +3166,6 @@ int vfs_mkobj2(struct vfsmount *mnt, struct dentry *dentry, umode_t mode,
+ 		fsnotify_create(dir, dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_mkobj2);
+-
+-
+-int vfs_mkobj(struct dentry *dentry, umode_t mode,
+-		int (*f)(struct dentry *, umode_t, void *),
+-		void *arg)
+-{
+-	return vfs_mkobj2(NULL, dentry, mode, f, arg);
+-}
+ EXPORT_SYMBOL(vfs_mkobj);
+ 
+ bool may_open_dev(const struct path *path)
+@@ -3209,7 +3177,6 @@ bool may_open_dev(const struct path *path)
+ static int may_open(const struct path *path, int acc_mode, int flag)
+ {
+ 	struct dentry *dentry = path->dentry;
+-	struct vfsmount *mnt = path->mnt;
+ 	struct inode *inode = dentry->d_inode;
+ 	int error;
+ 
+@@ -3234,7 +3201,7 @@ static int may_open(const struct path *path, int acc_mode, int flag)
+ 		break;
+ 	}
+ 
+-	error = inode_permission2(mnt, inode, MAY_OPEN | acc_mode);
++	error = inode_permission(inode, MAY_OPEN | acc_mode);
+ 	if (error)
+ 		return error;
+ 
+@@ -3269,7 +3236,7 @@ static int handle_truncate(struct file *filp)
+ 	if (!error)
+ 		error = security_path_truncate(path);
+ 	if (!error) {
+-		error = do_truncate2(path->mnt, path->dentry, 0,
++		error = do_truncate(path->dentry, 0,
+ 				    ATTR_MTIME|ATTR_CTIME|ATTR_OPEN,
+ 				    filp);
+ 	}
+@@ -3296,7 +3263,7 @@ static int may_o_create(const struct path *dir, struct dentry *dentry, umode_t m
+ 	    !kgid_has_mapping(s_user_ns, current_fsgid()))
+ 		return -EOVERFLOW;
+ 
+-	error = inode_permission2(dir->mnt, dir->dentry->d_inode, MAY_WRITE | MAY_EXEC);
++	error = inode_permission(dir->dentry->d_inode, MAY_WRITE | MAY_EXEC);
+ 	if (error)
+ 		return error;
+ 
+@@ -3734,8 +3701,7 @@ struct dentry *vfs_tmpfile(struct dentry *dentry, umode_t mode, int open_flag)
+ 	int error;
+ 
+ 	/* we want directory to be writable */
+-	error = inode_permission2(ERR_PTR(-EOPNOTSUPP), dir,
+-					MAY_WRITE | MAY_EXEC);
++	error = inode_permission(dir, MAY_WRITE | MAY_EXEC);
+ 	if (error)
+ 		goto out_err;
+ 	error = -EOPNOTSUPP;
+@@ -3759,6 +3725,7 @@ struct dentry *vfs_tmpfile(struct dentry *dentry, umode_t mode, int open_flag)
+ 		inode->i_state |= I_LINKABLE;
+ 		spin_unlock(&inode->i_lock);
+ 	}
++	ima_post_create_tmpfile(inode);
+ 	return child;
+ 
+ out_err:
+@@ -4067,9 +4034,9 @@ inline struct dentry *user_path_create(int dfd, const char __user *pathname,
+ }
+ EXPORT_SYMBOL(user_path_create);
+ 
+-int vfs_mknod2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, umode_t mode, dev_t dev)
++int vfs_mknod(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t dev)
+ {
+-	int error = may_create(mnt, dir, dentry);
++	int error = may_create(dir, dentry);
+ 
+ 	if (error)
+ 		return error;
+@@ -4093,12 +4060,6 @@ int vfs_mknod2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, u
+ 		fsnotify_create(dir, dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_mknod2);
+-
+-int vfs_mknod(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t dev)
+-{
+-	return vfs_mknod2(NULL, dir, dentry, mode, dev);
+-}
+ EXPORT_SYMBOL(vfs_mknod);
+ 
+ static int may_mknod(umode_t mode)
+@@ -4141,12 +4102,12 @@ long do_mknodat(int dfd, const char __user *filename, umode_t mode,
+ 		goto out;
+ 	switch (mode & S_IFMT) {
+ 		case 0: case S_IFREG:
+-			error = vfs_create2(path.mnt, path.dentry->d_inode,dentry,mode,true);
++			error = vfs_create(path.dentry->d_inode,dentry,mode,true);
+ 			if (!error)
+ 				ima_post_path_mknod(dentry);
+ 			break;
+ 		case S_IFCHR: case S_IFBLK:
+-			error = vfs_mknod2(path.mnt, path.dentry->d_inode,dentry,mode,
++			error = vfs_mknod(path.dentry->d_inode,dentry,mode,
+ 					new_decode_dev(dev));
+ 			break;
+ 		case S_IFIFO: case S_IFSOCK:
+@@ -4173,9 +4134,9 @@ SYSCALL_DEFINE3(mknod, const char __user *, filename, umode_t, mode, unsigned, d
+ 	return do_mknodat(AT_FDCWD, filename, mode, dev);
+ }
+ 
+-int vfs_mkdir2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, umode_t mode)
++int vfs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
+ {
+-	int error = may_create(mnt, dir, dentry);
++	int error = may_create(dir, dentry);
+ 	unsigned max_links = dir->i_sb->s_max_links;
+ 
+ 	if (error)
+@@ -4197,12 +4158,6 @@ int vfs_mkdir2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, u
+ 		fsnotify_mkdir(dir, dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_mkdir2);
+-
+-int vfs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
+-{
+-	return vfs_mkdir2(NULL, dir, dentry, mode);
+-}
+ EXPORT_SYMBOL(vfs_mkdir);
+ 
+ long do_mkdirat(int dfd, const char __user *pathname, umode_t mode)
+@@ -4221,7 +4176,7 @@ long do_mkdirat(int dfd, const char __user *pathname, umode_t mode)
+ 		mode &= ~current_umask();
+ 	error = security_path_mkdir(&path, dentry, mode);
+ 	if (!error)
+-		error = vfs_mkdir2(path.mnt, path.dentry->d_inode, dentry, mode);
++		error = vfs_mkdir(path.dentry->d_inode, dentry, mode);
+ 	done_path_create(&path, dentry);
+ 	if (retry_estale(error, lookup_flags)) {
+ 		lookup_flags |= LOOKUP_REVAL;
+@@ -4240,9 +4195,9 @@ SYSCALL_DEFINE2(mkdir, const char __user *, pathname, umode_t, mode)
+ 	return do_mkdirat(AT_FDCWD, pathname, mode);
+ }
+ 
+-int vfs_rmdir2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry)
++int vfs_rmdir(struct inode *dir, struct dentry *dentry)
+ {
+-	int error = may_delete(mnt, dir, dentry, 1);
++	int error = may_delete(dir, dentry, 1);
+ 
+ 	if (error)
+ 		return error;
+@@ -4277,12 +4232,6 @@ int vfs_rmdir2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry)
+ 		d_delete(dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_rmdir2);
+-
+-int vfs_rmdir(struct inode *dir, struct dentry *dentry)
+-{
+-	return vfs_rmdir2(NULL, dir, dentry);
+-}
+ EXPORT_SYMBOL(vfs_rmdir);
+ 
+ long do_rmdir(int dfd, const char __user *pathname)
+@@ -4328,7 +4277,7 @@ long do_rmdir(int dfd, const char __user *pathname)
+ 	error = security_path_rmdir(&path, dentry);
+ 	if (error)
+ 		goto exit3;
+-	error = vfs_rmdir2(path.mnt, path.dentry->d_inode, dentry);
++	error = vfs_rmdir(path.dentry->d_inode, dentry);
+ exit3:
+ 	dput(dentry);
+ exit2:
+@@ -4367,10 +4316,10 @@ SYSCALL_DEFINE1(rmdir, const char __user *, pathname)
+  * be appropriate for callers that expect the underlying filesystem not
+  * to be NFS exported.
+  */
+-int vfs_unlink2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, struct inode **delegated_inode)
++int vfs_unlink(struct inode *dir, struct dentry *dentry, struct inode **delegated_inode)
+ {
+ 	struct inode *target = dentry->d_inode;
+-	int error = may_delete(mnt, dir, dentry, 0);
++	int error = may_delete(dir, dentry, 0);
+ 
+ 	if (error)
+ 		return error;
+@@ -4405,12 +4354,6 @@ int vfs_unlink2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry,
+ 
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_unlink2);
+-
+-int vfs_unlink(struct inode *dir, struct dentry *dentry, struct inode **delegated_inode)
+-{
+-	return vfs_unlink2(NULL, dir, dentry, delegated_inode);
+-}
+ EXPORT_SYMBOL(vfs_unlink);
+ 
+ /*
+@@ -4456,7 +4399,7 @@ long do_unlinkat(int dfd, struct filename *name)
+ 		error = security_path_unlink(&path, dentry);
+ 		if (error)
+ 			goto exit2;
+-		error = vfs_unlink2(path.mnt, path.dentry->d_inode, dentry, &delegated_inode);
++		error = vfs_unlink(path.dentry->d_inode, dentry, &delegated_inode);
+ exit2:
+ 		dput(dentry);
+ 	}
+@@ -4506,9 +4449,9 @@ SYSCALL_DEFINE1(unlink, const char __user *, pathname)
+ 	return do_unlinkat(AT_FDCWD, getname(pathname));
+ }
+ 
+-int vfs_symlink2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry, const char *oldname)
++int vfs_symlink(struct inode *dir, struct dentry *dentry, const char *oldname)
+ {
+-	int error = may_create(mnt, dir, dentry);
++	int error = may_create(dir, dentry);
+ 
+ 	if (error)
+ 		return error;
+@@ -4525,12 +4468,6 @@ int vfs_symlink2(struct vfsmount *mnt, struct inode *dir, struct dentry *dentry,
+ 		fsnotify_create(dir, dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_symlink2);
+-
+-int vfs_symlink(struct inode *dir, struct dentry *dentry, const char *oldname)
+-{
+-	return vfs_symlink2(NULL, dir, dentry, oldname);
+-}
+ EXPORT_SYMBOL(vfs_symlink);
+ 
+ long do_symlinkat(const char __user *oldname, int newdfd,
+@@ -4553,7 +4490,7 @@ long do_symlinkat(const char __user *oldname, int newdfd,
+ 
+ 	error = security_path_symlink(&path, dentry, from->name);
+ 	if (!error)
+-		error = vfs_symlink2(path.mnt, path.dentry->d_inode, dentry, from->name);
++		error = vfs_symlink(path.dentry->d_inode, dentry, from->name);
+ 	done_path_create(&path, dentry);
+ 	if (retry_estale(error, lookup_flags)) {
+ 		lookup_flags |= LOOKUP_REVAL;
+@@ -4594,7 +4531,7 @@ SYSCALL_DEFINE2(symlink, const char __user *, oldname, const char __user *, newn
+  * be appropriate for callers that expect the underlying filesystem not
+  * to be NFS exported.
+  */
+-int vfs_link2(struct vfsmount *mnt, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry, struct inode **delegated_inode)
++int vfs_link(struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry, struct inode **delegated_inode)
+ {
+ 	struct inode *inode = old_dentry->d_inode;
+ 	unsigned max_links = dir->i_sb->s_max_links;
+@@ -4603,7 +4540,7 @@ int vfs_link2(struct vfsmount *mnt, struct dentry *old_dentry, struct inode *dir
+ 	if (!inode)
+ 		return -ENOENT;
+ 
+-	error = may_create(mnt, dir, new_dentry);
++	error = may_create(dir, new_dentry);
+ 	if (error)
+ 		return error;
+ 
+@@ -4653,12 +4590,6 @@ int vfs_link2(struct vfsmount *mnt, struct dentry *old_dentry, struct inode *dir
+ 		fsnotify_link(dir, inode, new_dentry);
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_link2);
+-
+-int vfs_link(struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry, struct inode **delegated_inode)
+-{
+-	return vfs_link2(NULL, old_dentry, dir, new_dentry, delegated_inode);
+-}
+ EXPORT_SYMBOL(vfs_link);
+ 
+ /*
+@@ -4714,7 +4645,7 @@ int do_linkat(int olddfd, const char __user *oldname, int newdfd,
+ 	error = security_path_link(old_path.dentry, &new_path, new_dentry);
+ 	if (error)
+ 		goto out_dput;
+-	error = vfs_link2(old_path.mnt, old_path.dentry, new_path.dentry->d_inode, new_dentry, &delegated_inode);
++	error = vfs_link(old_path.dentry, new_path.dentry->d_inode, new_dentry, &delegated_inode);
+ out_dput:
+ 	done_path_create(&new_path, new_dentry);
+ 	if (delegated_inode) {
+@@ -4796,8 +4727,7 @@ SYSCALL_DEFINE2(link, const char __user *, oldname, const char __user *, newname
+  *	   ->i_mutex on parents, which works but leads to some truly excessive
+  *	   locking].
+  */
+-int vfs_rename2(struct vfsmount *mnt,
+-	       struct inode *old_dir, struct dentry *old_dentry,
++int vfs_rename(struct inode *old_dir, struct dentry *old_dentry,
+ 	       struct inode *new_dir, struct dentry *new_dentry,
+ 	       struct inode **delegated_inode, unsigned int flags)
+ {
+@@ -4812,19 +4742,19 @@ int vfs_rename2(struct vfsmount *mnt,
+ 	if (source == target)
+ 		return 0;
+ 
+-	error = may_delete(mnt, old_dir, old_dentry, is_dir);
++	error = may_delete(old_dir, old_dentry, is_dir);
+ 	if (error)
+ 		return error;
+ 
+ 	if (!target) {
+-		error = may_create(mnt, new_dir, new_dentry);
++		error = may_create(new_dir, new_dentry);
+ 	} else {
+ 		new_is_dir = d_is_dir(new_dentry);
+ 
+ 		if (!(flags & RENAME_EXCHANGE))
+-			error = may_delete(mnt, new_dir, new_dentry, is_dir);
++			error = may_delete(new_dir, new_dentry, is_dir);
+ 		else
+-			error = may_delete(mnt, new_dir, new_dentry, new_is_dir);
++			error = may_delete(new_dir, new_dentry, new_is_dir);
+ 	}
+ 	if (error)
+ 		return error;
+@@ -4838,12 +4768,12 @@ int vfs_rename2(struct vfsmount *mnt,
+ 	 */
+ 	if (new_dir != old_dir) {
+ 		if (is_dir) {
+-			error = inode_permission2(mnt, source, MAY_WRITE);
++			error = inode_permission(source, MAY_WRITE);
+ 			if (error)
+ 				return error;
+ 		}
+ 		if ((flags & RENAME_EXCHANGE) && new_is_dir) {
+-			error = inode_permission2(mnt, target, MAY_WRITE);
++			error = inode_permission(target, MAY_WRITE);
+ 			if (error)
+ 				return error;
+ 		}
+@@ -4920,14 +4850,6 @@ int vfs_rename2(struct vfsmount *mnt,
+ 
+ 	return error;
+ }
+-EXPORT_SYMBOL_GPL(vfs_rename2);
+-
+-int vfs_rename(struct inode *old_dir, struct dentry *old_dentry,
+-	       struct inode *new_dir, struct dentry *new_dentry,
+-	       struct inode **delegated_inode, unsigned int flags)
+-{
+-	return vfs_rename2(NULL, old_dir, old_dentry, new_dir, new_dentry, delegated_inode, flags);
+-}
+ EXPORT_SYMBOL(vfs_rename);
+ 
+ static int do_renameat2(int olddfd, const char __user *oldname, int newdfd,
+@@ -5041,7 +4963,7 @@ static int do_renameat2(int olddfd, const char __user *oldname, int newdfd,
+ 				     &new_path, new_dentry, flags);
+ 	if (error)
+ 		goto exit5;
+-	error = vfs_rename2(old_path.mnt, old_path.dentry->d_inode, old_dentry,
++	error = vfs_rename(old_path.dentry->d_inode, old_dentry,
+ 			   new_path.dentry->d_inode, new_dentry,
+ 			   &delegated_inode, flags);
+ exit5:
+@@ -5092,7 +5014,7 @@ SYSCALL_DEFINE2(rename, const char __user *, oldname, const char __user *, newna
+ 
+ int vfs_whiteout(struct inode *dir, struct dentry *dentry)
+ {
+-	int error = may_create(NULL, dir, dentry);
++	int error = may_create(dir, dentry);
+ 	if (error)
+ 		return error;
+ 
+@@ -5206,10 +5128,9 @@ const char *vfs_get_link(struct dentry *dentry, struct delayed_call *done)
+ EXPORT_SYMBOL(vfs_get_link);
+ 
+ /* get the link contents into pagecache */
+-const char *page_get_link(struct dentry *dentry, struct inode *inode,
+-			  struct delayed_call *callback)
++static char *__page_get_link(struct dentry *dentry, struct inode *inode,
++			     struct delayed_call *callback)
+ {
+-	char *kaddr;
+ 	struct page *page;
+ 	struct address_space *mapping = inode->i_mapping;
+ 
+@@ -5228,8 +5149,23 @@ const char *page_get_link(struct dentry *dentry, struct inode *inode,
+ 	}
+ 	set_delayed_call(callback, page_put_link, page);
+ 	BUG_ON(mapping_gfp_mask(mapping) & __GFP_HIGHMEM);
+-	kaddr = page_address(page);
+-	nd_terminate_link(kaddr, inode->i_size, PAGE_SIZE - 1);
++	return page_address(page);
++}
++
++const char *page_get_link_raw(struct dentry *dentry, struct inode *inode,
++			      struct delayed_call *callback)
++{
++	return __page_get_link(dentry, inode, callback);
++}
++EXPORT_SYMBOL_GPL(page_get_link_raw);
++
++const char *page_get_link(struct dentry *dentry, struct inode *inode,
++					struct delayed_call *callback)
++{
++	char *kaddr = __page_get_link(dentry, inode, callback);
++
++	if (!IS_ERR(kaddr))
++		nd_terminate_link(kaddr, inode->i_size, PAGE_SIZE - 1);
+ 	return kaddr;
+ }
+ 
+diff --git a/fs/notify/inotify/inotify_fsnotify.c b/fs/notify/inotify/inotify_fsnotify.c
+index 16b8702af..70a7e8f30 100644
+--- a/fs/notify/inotify/inotify_fsnotify.c
++++ b/fs/notify/inotify/inotify_fsnotify.c
+@@ -77,6 +77,7 @@ int inotify_handle_event(struct fsnotify_group *group,
+ 	int ret;
+ 	int len = 0;
+ 	int alloc_len = sizeof(struct inotify_event_info);
++	struct mem_cgroup *old_memcg;
+ 
+ 	if (WARN_ON(fsnotify_iter_vfsmount_mark(iter_info)))
+ 		return 0;
+@@ -104,9 +105,9 @@ int inotify_handle_event(struct fsnotify_group *group,
+ 	 * trigger OOM killer in the target monitoring memcg as it may have
+ 	 * security repercussion.
+ 	 */
+-	memalloc_use_memcg(group->memcg);
++	old_memcg = set_active_memcg(group->memcg);
+ 	event = kmalloc(alloc_len, GFP_KERNEL_ACCOUNT | __GFP_RETRY_MAYFAIL);
+-	memalloc_unuse_memcg();
++	set_active_memcg(old_memcg);
+ 
+ 	if (unlikely(!event)) {
+ 		/*
+diff --git a/fs/pipe.c b/fs/pipe.c
+index 4f3591bf4..a6aebd95e 100644
+--- a/fs/pipe.c
++++ b/fs/pipe.c
+@@ -156,8 +156,7 @@ static int anon_pipe_buf_steal(struct pipe_inode_info *pipe,
+ 	struct page *page = buf->page;
+ 
+ 	if (page_count(page) == 1) {
+-		if (memcg_kmem_enabled())
+-			memcg_kmem_uncharge(page, 0);
++		memcg_kmem_uncharge_page(page, 0);
+ 		__SetPageLocked(page);
+ 		return 0;
+ 	}
+diff --git a/fs/utimes.c b/fs/utimes.c
+index 1039ef737..69d4b6ba1 100644
+--- a/fs/utimes.c
++++ b/fs/utimes.c
+@@ -88,7 +88,7 @@ static int utimes_common(const struct path *path, struct timespec64 *times)
+ 	}
+ retry_deleg:
+ 	inode_lock(inode);
+-	error = notify_change2(path->mnt, path->dentry, &newattrs, &delegated_inode);
++	error = notify_change(path->dentry, &newattrs, &delegated_inode);
+ 	inode_unlock(inode);
+ 	if (delegated_inode) {
+ 		error = break_deleg_wait(&delegated_inode);
+diff --git a/fs/xattr.c b/fs/xattr.c
+index df321397f..6ddd042ff 100644
+--- a/fs/xattr.c
++++ b/fs/xattr.c
+@@ -130,7 +130,7 @@ xattr_permission(struct inode *inode, const char *name, int mask)
+ 			return -EPERM;
+ 	}
+ 
+-	return inode_permission2(ERR_PTR(-EOPNOTSUPP), inode, mask);
++	return inode_permission(inode, mask);
+ }
+ 
+ int
+diff --git a/include/linux/icmpv6.h b/include/linux/icmpv6.h
+index 0be0d68fb..9055cb380 100644
+--- a/include/linux/icmpv6.h
++++ b/include/linux/icmpv6.h
+@@ -90,4 +90,18 @@ extern void				icmpv6_flow_init(struct sock *sk,
+ 							 const struct in6_addr *saddr,
+ 							 const struct in6_addr *daddr,
+ 							 int oif);
++
++static inline bool icmpv6_is_err(int type)
++{
++	switch (type) {
++	case ICMPV6_DEST_UNREACH:
++	case ICMPV6_PKT_TOOBIG:
++	case ICMPV6_TIME_EXCEED:
++	case ICMPV6_PARAMPROB:
++		return true;
++	}
++
++	return false;
++}
++
+ #endif
+diff --git a/include/linux/ipv6.h b/include/linux/ipv6.h
+index 26b7b2695..c994975f0 100644
+--- a/include/linux/ipv6.h
++++ b/include/linux/ipv6.h
+@@ -15,7 +15,6 @@ struct ipv6_devconf {
+ 	__s32		forwarding;
+ 	__s32		hop_limit;
+ 	__s32		mtu6;
+-	__s32		ra_mtu;
+ 	__s32		accept_ra;
+ 	__s32		accept_redirects;
+ 	__s32		autoconf;
+@@ -34,6 +33,7 @@ struct ipv6_devconf {
+ 	__s32		max_desync_factor;
+ 	__s32		max_addresses;
+ 	__s32		accept_ra_defrtr;
++	__u32		ra_defrtr_metric;
+ 	__s32		accept_ra_min_hop_limit;
+ 	__s32		accept_ra_pinfo;
+ 	__s32		ignore_routes_with_linkdown;
+@@ -78,6 +78,7 @@ struct ipv6_devconf {
+ 	__u32		addr_gen_mode;
+ 	__s32		disable_policy;
+ 	__s32           ndisc_tclass;
++	__s32		rpl_seg_enabled;
+ 
+ 	struct ctl_table_header *sysctl_header;
+ 
+diff --git a/include/linux/kasan-checks.h b/include/linux/kasan-checks.h
+index a61dc075e..ac6aba632 100644
+--- a/include/linux/kasan-checks.h
++++ b/include/linux/kasan-checks.h
+@@ -2,14 +2,43 @@
+ #ifndef _LINUX_KASAN_CHECKS_H
+ #define _LINUX_KASAN_CHECKS_H
+ 
+-#if defined(__SANITIZE_ADDRESS__) || defined(__KASAN_INTERNAL)
+-void kasan_check_read(const volatile void *p, unsigned int size);
+-void kasan_check_write(const volatile void *p, unsigned int size);
++#include <linux/types.h>
++
++/*
++ * __kasan_check_*: Always available when KASAN is enabled. This may be used
++ * even in compilation units that selectively disable KASAN, but must use KASAN
++ * to validate access to an address.   Never use these in header files!
++ */
++#ifdef CONFIG_KASAN
++bool __kasan_check_read(const volatile void *p, unsigned int size);
++bool __kasan_check_write(const volatile void *p, unsigned int size);
++#else
++static inline bool __kasan_check_read(const volatile void *p, unsigned int size)
++{
++	return true;
++}
++static inline bool __kasan_check_write(const volatile void *p, unsigned int size)
++{
++	return true;
++}
++#endif
++
++/*
++ * kasan_check_*: Only available when the particular compilation unit has KASAN
++ * instrumentation enabled. May be used in header files.
++ */
++#ifdef __SANITIZE_ADDRESS__
++#define kasan_check_read __kasan_check_read
++#define kasan_check_write __kasan_check_write
+ #else
+-static inline void kasan_check_read(const volatile void *p, unsigned int size)
+-{ }
+-static inline void kasan_check_write(const volatile void *p, unsigned int size)
+-{ }
++static inline bool kasan_check_read(const volatile void *p, unsigned int size)
++{
++	return true;
++}
++static inline bool kasan_check_write(const volatile void *p, unsigned int size)
++{
++	return true;
++}
+ #endif
+ 
+ #endif
+diff --git a/include/linux/uaccess.h b/include/linux/uaccess.h
+index 2b5efcc1c..403e5281c 100644
+--- a/include/linux/uaccess.h
++++ b/include/linux/uaccess.h
+@@ -326,6 +326,13 @@ extern long strnlen_unsafe_user(const void __user *unsafe_addr, long count);
+ #define get_kernel_nofault(val, ptr)		\
+ 	copy_from_kernel_nofault(&(val), (ptr), sizeof(val))
+ 
++#ifndef probe_kernel_read
++#define probe_kernel_read(dst, src, size)	copy_from_kernel_nofault(dst, src, size)
++#endif
++#ifndef probe_kernel_address
++#define probe_kernel_address(addr, retval)	get_kernel_nofault(retval, addr)
++#endif
++
+ #ifndef user_access_begin
+ #define user_access_begin(type, ptr, len) access_ok(type, ptr, len)
+ #define user_access_end() do { } while (0)
+diff --git a/include/net/ipv6_stubs.h b/include/net/ipv6_stubs.h
+index e7b297649..2ffabb9c6 100644
+--- a/include/net/ipv6_stubs.h
++++ b/include/net/ipv6_stubs.h
+@@ -1,64 +1,75 @@
+-/* SPDX-License-Identifier: GPL-2.0 */
+-#ifndef _IPV6_STUBS_H
+-#define _IPV6_STUBS_H
+-
+-#include <linux/in6.h>
+-#include <linux/netdevice.h>
+-#include <linux/skbuff.h>
+-#include <net/dst.h>
+-#include <net/flow.h>
+-#include <net/neighbour.h>
+-#include <net/sock.h>
+-
+-/* structs from net/ip6_fib.h */
+-struct fib6_info;
+-
+-/* A stub used by vxlan module. This is ugly, ideally these
+- * symbols should be built into the core kernel.
+- */
+-struct ipv6_stub {
+-	int (*ipv6_sock_mc_join)(struct sock *sk, int ifindex,
+-				 const struct in6_addr *addr);
+-	int (*ipv6_sock_mc_drop)(struct sock *sk, int ifindex,
+-				 const struct in6_addr *addr);
+-	struct dst_entry *(*ipv6_dst_lookup_flow)(struct net *net,
+-						  const struct sock *sk,
+-						  struct flowi6 *fl6,
+-						  const struct in6_addr *final_dst);
+-
+-	struct fib6_table *(*fib6_get_table)(struct net *net, u32 id);
+-	struct fib6_info *(*fib6_lookup)(struct net *net, int oif,
+-					 struct flowi6 *fl6, int flags);
+-	struct fib6_info *(*fib6_table_lookup)(struct net *net,
+-					      struct fib6_table *table,
+-					      int oif, struct flowi6 *fl6,
+-					      int flags);
+-	struct fib6_info *(*fib6_multipath_select)(const struct net *net,
+-						   struct fib6_info *f6i,
+-						   struct flowi6 *fl6, int oif,
+-						   const struct sk_buff *skb,
+-						   int strict);
+-	u32 (*ip6_mtu_from_fib6)(struct fib6_info *f6i, struct in6_addr *daddr,
+-				 struct in6_addr *saddr);
+-
+-	void (*udpv6_encap_enable)(void);
+-	void (*ndisc_send_na)(struct net_device *dev, const struct in6_addr *daddr,
+-			      const struct in6_addr *solicited_addr,
+-			      bool router, bool solicited, bool override, bool inc_opt);
+-	struct neigh_table *nd_tbl;
+-};
+-extern const struct ipv6_stub *ipv6_stub __read_mostly;
+-
+-/* A stub used by bpf helpers. Similarly ugly as ipv6_stub */
+-struct ipv6_bpf_stub {
+-	int (*inet6_bind)(struct sock *sk, struct sockaddr *uaddr, int addr_len,
+-			  u32 flags);
+-	struct sock *(*udp6_lib_lookup)(struct net *net,
+-					const struct in6_addr *saddr, __be16 sport,
+-					const struct in6_addr *daddr, __be16 dport,
+-					int dif, int sdif, struct udp_table *tbl,
+-					struct sk_buff *skb);
+-};
+-extern const struct ipv6_bpf_stub *ipv6_bpf_stub __read_mostly;
+-
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _IPV6_STUBS_H
++#define _IPV6_STUBS_H
++
++#include <linux/in6.h>
++#include <linux/netdevice.h>
++#include <linux/skbuff.h>
++#include <net/dst.h>
++#include <net/flow.h>
++#include <net/neighbour.h>
++#include <net/sock.h>
++
++/* structs from net/ip6_fib.h */
++struct fib6_info;
++struct fib6_nh;
++struct fib6_config;
++struct fib6_result;
++
++/* A stub used by vxlan module. This is ugly, ideally these
++ * symbols should be built into the core kernel.
++ */
++struct ipv6_stub {
++	int (*ipv6_sock_mc_join)(struct sock *sk, int ifindex,
++				 const struct in6_addr *addr);
++	int (*ipv6_sock_mc_drop)(struct sock *sk, int ifindex,
++				 const struct in6_addr *addr);
++	struct dst_entry *(*ipv6_dst_lookup_flow)(struct net *net,
++						  const struct sock *sk,
++						  struct flowi6 *fl6,
++						  const struct in6_addr *final_dst);
++
++	struct fib6_table *(*fib6_get_table)(struct net *net, u32 id);
++	int (*fib6_lookup)(struct net *net, int oif, struct flowi6 *fl6,
++			   struct fib6_result *res, int flags);
++	int (*fib6_table_lookup)(struct net *net, struct fib6_table *table,
++				 int oif, struct flowi6 *fl6,
++				 struct fib6_result *res, int flags);
++	void (*fib6_select_path)(const struct net *net, struct fib6_result *res,
++				 struct flowi6 *fl6, int oif, bool oif_match,
++				 const struct sk_buff *skb, int strict);
++	u32 (*ip6_mtu_from_fib6)(const struct fib6_result *res,
++				 const struct in6_addr *daddr,
++				 const struct in6_addr *saddr);
++
++	int (*fib6_nh_init)(struct net *net, struct fib6_nh *fib6_nh,
++			    struct fib6_config *cfg, gfp_t gfp_flags,
++			    struct netlink_ext_ack *extack);
++	void (*fib6_nh_release)(struct fib6_nh *fib6_nh);
++	void (*fib6_nh_release_dsts)(struct fib6_nh *fib6_nh);
++	void (*fib6_update_sernum)(struct net *net, struct fib6_info *rt);
++	int (*ip6_del_rt)(struct net *net, struct fib6_info *rt, bool skip_notify);
++	void (*fib6_rt_update)(struct net *net, struct fib6_info *rt,
++			       struct nl_info *info);
++
++	void (*udpv6_encap_enable)(void);
++	void (*ndisc_send_na)(struct net_device *dev, const struct in6_addr *daddr,
++			      const struct in6_addr *solicited_addr,
++			      bool router, bool solicited, bool override, bool inc_opt);
++	struct neigh_table *nd_tbl;
++};
++extern const struct ipv6_stub *ipv6_stub __read_mostly;
++
++/* A stub used by bpf helpers. Similarly ugly as ipv6_stub */
++struct ipv6_bpf_stub {
++	int (*inet6_bind)(struct sock *sk, struct sockaddr *uaddr, int addr_len,
++			  u32 flags);
++	struct sock *(*udp6_lib_lookup)(struct net *net,
++					const struct in6_addr *saddr, __be16 sport,
++					const struct in6_addr *daddr, __be16 dport,
++					int dif, int sdif, struct udp_table *tbl,
++					struct sk_buff *skb);
++};
++extern const struct ipv6_bpf_stub *ipv6_bpf_stub __read_mostly;
++
+ #endif
+\ No newline at end of file
+diff --git a/include/trace/events/fib.h b/include/trace/events/fib.h
+index 61ea7a24c..6f2a4dc35 100644
+--- a/include/trace/events/fib.h
++++ b/include/trace/events/fib.h
+@@ -13,9 +13,9 @@
+ TRACE_EVENT(fib_table_lookup,
+ 
+ 	TP_PROTO(u32 tb_id, const struct flowi4 *flp,
+-		 const struct fib_nh *nh, int err),
++		 const struct fib_nh_common *nhc, int err),
+ 
+-	TP_ARGS(tb_id, flp, nh, err),
++	TP_ARGS(tb_id, flp, nhc, err),
+ 
+ 	TP_STRUCT__entry(
+ 		__field(	u32,	tb_id		)
+@@ -28,14 +28,17 @@ TRACE_EVENT(fib_table_lookup,
+ 		__field(	__u8,	flags		)
+ 		__array(	__u8,	src,	4	)
+ 		__array(	__u8,	dst,	4	)
+-		__array(	__u8,	gw,	4	)
+-		__array(	__u8,	saddr,	4	)
++		__array(	__u8,	gw4,	4	)
++		__array(	__u8,	gw6,	16	)
+ 		__field(	u16,	sport		)
+ 		__field(	u16,	dport		)
+ 		__dynamic_array(char,  name,   IFNAMSIZ )
+ 	),
+ 
+ 	TP_fast_assign(
++		struct in6_addr in6_zero = {};
++		struct net_device *dev;
++		struct in6_addr *in6;
+ 		__be32 *p32;
+ 
+ 		__entry->tb_id = tb_id;
+@@ -62,33 +65,37 @@ TRACE_EVENT(fib_table_lookup,
+ 			__entry->dport = 0;
+ 		}
+ 
+-		if (nh) {
+-			struct net_device *dev;
++		dev = nhc ? nhc->nhc_dev : NULL;
++		__assign_str(name, dev ? dev->name : "-");
+ 
+-			p32 = (__be32 *) __entry->saddr;
+-			*p32 = nh->nh_saddr;
++		if (nhc) {
++			if (nhc->nhc_gw_family == AF_INET) {
++				p32 = (__be32 *) __entry->gw4;
++				*p32 = nhc->nhc_gw.ipv4;
+ 
+-			p32 = (__be32 *) __entry->gw;
+-			*p32 = nh->fib_nh_gw4;
++				in6 = (struct in6_addr *)__entry->gw6;
++				*in6 = in6_zero;
++			} else if (nhc->nhc_gw_family == AF_INET6) {
++				p32 = (__be32 *) __entry->gw4;
++				*p32 = 0;
+ 
+-			dev = nh->fib_nh_dev;
+-			__assign_str(name, dev ? dev->name : "-");
++				in6 = (struct in6_addr *)__entry->gw6;
++				*in6 = nhc->nhc_gw.ipv6;
++			}
+ 		} else {
+-			p32 = (__be32 *) __entry->saddr;
++			p32 = (__be32 *) __entry->gw4;
+ 			*p32 = 0;
+ 
+-			p32 = (__be32 *) __entry->gw;
+-			*p32 = 0;
+-
+-			__assign_str(name, "-");
++			in6 = (struct in6_addr *)__entry->gw6;
++			*in6 = in6_zero;
+ 		}
+ 	),
+ 
+-	TP_printk("table %u oif %d iif %d proto %u %pI4/%u -> %pI4/%u tos %d scope %d flags %x ==> dev %s gw %pI4 src %pI4 err %d",
++	TP_printk("table %u oif %d iif %d proto %u %pI4/%u -> %pI4/%u tos %d scope %d flags %x ==> dev %s gw %pI4/%pI6c err %d",
+ 		  __entry->tb_id, __entry->oif, __entry->iif, __entry->proto,
+ 		  __entry->src, __entry->sport, __entry->dst, __entry->dport,
+ 		  __entry->tos, __entry->scope, __entry->flags,
+-		  __get_str(name), __entry->gw, __entry->saddr, __entry->err)
++		  __get_str(name), __entry->gw4, __entry->gw6, __entry->err)
+ );
+ #endif /* _TRACE_FIB_H */
+ 
+diff --git a/include/trace/events/fib6.h b/include/trace/events/fib6.h
+index b088b54d6..c6abdcc77 100644
+--- a/include/trace/events/fib6.h
++++ b/include/trace/events/fib6.h
+@@ -12,10 +12,10 @@
+ 
+ TRACE_EVENT(fib6_table_lookup,
+ 
+-	TP_PROTO(const struct net *net, const struct fib6_info *f6i,
++	TP_PROTO(const struct net *net, const struct fib6_result *res,
+ 		 struct fib6_table *table, const struct flowi6 *flp),
+ 
+-	TP_ARGS(net, f6i, table, flp),
++	TP_ARGS(net, res, table, flp),
+ 
+ 	TP_STRUCT__entry(
+ 		__field(	u32,	tb_id		)
+@@ -39,7 +39,7 @@ TRACE_EVENT(fib6_table_lookup,
+ 		struct in6_addr *in6;
+ 
+ 		__entry->tb_id = table->tb6_id;
+-		__entry->err = ip6_rt_type_to_error(f6i->fib6_type);
++		__entry->err = ip6_rt_type_to_error(res->fib6_type);
+ 		__entry->oif = flp->flowi6_oif;
+ 		__entry->iif = flp->flowi6_iif;
+ 		__entry->tos = ip6_tclass(flp->flowlabel);
+@@ -62,20 +62,20 @@ TRACE_EVENT(fib6_table_lookup,
+ 			__entry->dport = 0;
+ 		}
+ 
+-		if (f6i->fib6_nh.nh_dev) {
+-			__assign_str(name, f6i->fib6_nh.nh_dev);
++		if (res->nh && res->nh->fib_nh_dev) {
++			__assign_str(name, res->nh->fib_nh_dev);
+ 		} else {
+ 			__assign_str(name, "-");
+ 		}
+-		if (f6i == net->ipv6.fib6_null_entry) {
++		if (res->f6i == net->ipv6.fib6_null_entry) {
+ 			struct in6_addr in6_zero = {};
+ 
+ 			in6 = (struct in6_addr *)__entry->gw;
+ 			*in6 = in6_zero;
+ 
+-		} else if (f6i) {
++		} else if (res->nh) {
+ 			in6 = (struct in6_addr *)__entry->gw;
+-			*in6 = f6i->fib6_nh.nh_gw;
++			*in6 = res->nh->fib_nh_gw6;
+ 		}
+ 	),
+ 
+diff --git a/include/uapi/linux/ipv6.h b/include/uapi/linux/ipv6.h
+index f8044bf11..70603775f 100644
+--- a/include/uapi/linux/ipv6.h
++++ b/include/uapi/linux/ipv6.h
+@@ -40,6 +40,7 @@ struct in6_ifreq {
+ #define IPV6_SRCRT_STRICT	0x01	/* Deprecated; will be removed */
+ #define IPV6_SRCRT_TYPE_0	0	/* Deprecated; will be removed */
+ #define IPV6_SRCRT_TYPE_2	2	/* IPv6 type 2 Routing Header	*/
++#define IPV6_SRCRT_TYPE_3	3	/* RPL Segment Routing with IPv6 */
+ #define IPV6_SRCRT_TYPE_4	4	/* Segment Routing with IPv6 */
+ 
+ /*
+@@ -139,7 +140,6 @@ enum {
+ 	DEVCONF_FORWARDING = 0,
+ 	DEVCONF_HOPLIMIT,
+ 	DEVCONF_MTU6,
+-	DEVCONF_RA_MTU,
+ 	DEVCONF_ACCEPT_RA,
+ 	DEVCONF_ACCEPT_REDIRECTS,
+ 	DEVCONF_AUTOCONF,
+@@ -188,6 +188,8 @@ enum {
+ 	DEVCONF_DISABLE_POLICY,
+ 	DEVCONF_ACCEPT_RA_RT_INFO_MIN_PLEN,
+ 	DEVCONF_NDISC_TCLASS,
++	DEVCONF_RPL_SEG_ENABLED,
++	DEVCONF_RA_DEFRTR_METRIC,
+ 	DEVCONF_MAX
+ };
+ 
+diff --git a/include/uapi/linux/rtnetlink.h b/include/uapi/linux/rtnetlink.h
+index 463993676..306837e7e 100644
+--- a/include/uapi/linux/rtnetlink.h
++++ b/include/uapi/linux/rtnetlink.h
+@@ -157,6 +157,13 @@ enum {
+ 	RTM_GETCHAIN,
+ #define RTM_GETCHAIN RTM_GETCHAIN
+ 
++	RTM_NEWNEXTHOP = 104,
++#define RTM_NEWNEXTHOP	RTM_NEWNEXTHOP
++	RTM_DELNEXTHOP,
++#define RTM_DELNEXTHOP	RTM_DELNEXTHOP
++	RTM_GETNEXTHOP,
++#define RTM_GETNEXTHOP	RTM_GETNEXTHOP
++
+ 	__RTM_MAX,
+ #define RTM_MAX		(((__RTM_MAX + 3) & ~3) - 1)
+ };
+@@ -295,6 +302,13 @@ enum rt_scope_t {
+ #define RTM_F_PREFIX		0x800	/* Prefix addresses		*/
+ #define RTM_F_LOOKUP_TABLE	0x1000	/* set rtm_table to FIB lookup result */
+ #define RTM_F_FIB_MATCH	        0x2000	/* return full fib lookup match */
++#define RTM_F_OFFLOAD		0x4000	/* route is offloaded */
++#define RTM_F_TRAP		0x8000	/* route is trapping packets */
++#define RTM_F_OFFLOAD_FAILED	0x20000000 /* route offload failed, this value
++					    * is chosen to avoid conflicts with
++					    * other flags defined in
++					    * include/uapi/linux/ipv6_route.h
++					    */
+ 
+ /* Reserved table identifiers */
+ 
+@@ -342,6 +356,7 @@ enum rtattr_type_t {
+ 	RTA_IP_PROTO,
+ 	RTA_SPORT,
+ 	RTA_DPORT,
++	RTA_NH_ID,
+ 	__RTA_MAX
+ };
+ 
+@@ -704,6 +719,8 @@ enum rtnetlink_groups {
+ #define RTNLGRP_IPV4_MROUTE_R	RTNLGRP_IPV4_MROUTE_R
+ 	RTNLGRP_IPV6_MROUTE_R,
+ #define RTNLGRP_IPV6_MROUTE_R	RTNLGRP_IPV6_MROUTE_R
++	RTNLGRP_NEXTHOP,
++#define RTNLGRP_NEXTHOP		RTNLGRP_NEXTHOP
+ 	__RTNLGRP_MAX
+ };
+ #define RTNLGRP_MAX	(__RTNLGRP_MAX - 1)
+diff --git a/init/main.c b/init/main.c
+index 1861ac09d..6b939c95e 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -37,6 +37,7 @@
+ #include <linux/security.h>
+ #include <linux/smp.h>
+ #include <linux/profile.h>
++#include <linux/kfence.h>
+ #include <linux/rcupdate.h>
+ #include <linux/moduleparam.h>
+ #include <linux/kallsyms.h>
+@@ -91,7 +92,7 @@
+ #include <linux/cache.h>
+ #include <linux/rodata_test.h>
+ #include <linux/jump_label.h>
+-#include <linux/bootprof.h>
++#include <linux/mem_encrypt.h>
+ 
+ #include <asm/io.h>
+ #include <asm/setup.h>
+@@ -539,6 +540,7 @@ static void __init mm_init(void)
+ 	 * bigger than MAX_ORDER unless SPARSEMEM.
+ 	 */
+ 	page_ext_init_flatmem();
++	kfence_alloc_pool();
+ 	report_meminit();
+ 	mem_init();
+ 	kmem_cache_init();
+@@ -595,6 +597,9 @@ asmlinkage __visible void __init start_kernel(void)
+ 		parse_args("Setting init args", after_dashes, NULL, 0, -1, -1,
+ 			   NULL, set_init_arg);
+ 
++	/* Architectural and non-timekeeping rng init, before allocator init */
++	random_init_early(command_line);
++
+ 	/*
+ 	 * These use large bootmem allocations and must precede
+ 	 * kmem_cache_init()
+@@ -659,14 +664,11 @@ asmlinkage __visible void __init start_kernel(void)
+ 	timekeeping_init();
+ 	time_init();
+ 
+-	/*
+-	 * For best initial stack canary entropy, prepare it after:
+-	 * - setup_arch() for any UEFI RNG entropy and boot cmdline access
+-	 * - timekeeping_init() for ktime entropy used in random_init()
+-	 * - time_init() for making random_get_entropy() work on some platforms
+-	 * - random_init() to initialize the RNG from from early entropy sources
+-	 */
+-	random_init(command_line);
++	/* This must be after timekeeping is initialized */
++	random_init();
++
++	/* These make use of the fully initialized rng */
++	kfence_init();
+ 	boot_init_stack_canary();
+ 
+ 	perf_event_init();
+@@ -893,24 +895,17 @@ static inline void do_trace_initcall_finish(initcall_t fn, int ret)
+ }
+ #endif /* !TRACEPOINTS_ENABLED */
+ 
+-
+ int __init_or_module do_one_initcall(initcall_t fn)
+ {
+ 	int count = preempt_count();
+ 	char msgbuf[64];
+ 	int ret;
+-#ifdef CONFIG_MTPROF
+-	unsigned long long ts;
+-#endif
+ 
+ 	if (initcall_blacklisted(fn))
+ 		return -EPERM;
+ 
+ 	do_trace_initcall_start(fn);
+-	BOOTPROF_TIME_LOG_START(ts);
+ 	ret = fn();
+-	BOOTPROF_TIME_LOG_END(ts);
+-	bootprof_initcall(fn, ts);
+ 	do_trace_initcall_finish(fn, ret);
+ 
+ 	msgbuf[0] = 0;
+@@ -1094,7 +1089,6 @@ static int __ref kernel_init(void *unused)
+ 	/* need to finish all async __init code before freeing the memory */
+ 	async_synchronize_full();
+ 	ftrace_free_init_mem();
+-	jump_label_invalidate_initmem();
+ 	free_initmem();
+ 	mark_readonly();
+ 
+@@ -1109,8 +1103,6 @@ static int __ref kernel_init(void *unused)
+ 
+ 	rcu_end_inkernel_boot();
+ 
+-	bootprof_log_boot("Kernel_init_done");
+-
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)
+diff --git a/kernel/rcu/tree.c b/kernel/rcu/tree.c
+index 2a1fdcaca..4f2d62f1e 100644
+--- a/kernel/rcu/tree.c
++++ b/kernel/rcu/tree.c
+@@ -1272,6 +1272,7 @@ static int rcu_implicit_dynticks_qs(struct rcu_data *rdp)
+ 		    !rdp->rcu_iw_pending && rdp->rcu_iw_gp_seq != rnp->gp_seq &&
+ 		    (rnp->ffmask & rdp->grpmask)) {
+ 			init_irq_work(&rdp->rcu_iw, rcu_iw_handler);
++			atomic_set(&rdp->rcu_iw.flags, IRQ_WORK_HARD_IRQ);
+ 			rdp->rcu_iw_pending = true;
+ 			rdp->rcu_iw_gp_seq = rnp->gp_seq;
+ 			irq_work_queue_on(&rdp->rcu_iw, rdp->cpu);
+@@ -1398,7 +1399,6 @@ static void print_other_cpu_stall(struct rcu_state *rsp, unsigned long gp_seq)
+ 	 * See Documentation/RCU/stallwarn.txt for info on how to debug
+ 	 * RCU CPU stall warnings.
+ 	 */
+-	check_held_locks(1);
+ 	pr_err("INFO: %s detected stalls on CPUs/tasks:", rsp->name);
+ 	print_cpu_stall_info_begin();
+ 	rcu_for_each_leaf_node(rsp, rnp) {
+@@ -1470,7 +1470,6 @@ static void print_cpu_stall(struct rcu_state *rsp)
+ 	 * See Documentation/RCU/stallwarn.txt for info on how to debug
+ 	 * RCU CPU stall warnings.
+ 	 */
+-	check_held_locks(1);
+ 	pr_err("INFO: %s self-detected stall on CPU", rsp->name);
+ 	print_cpu_stall_info_begin();
+ 	raw_spin_lock_irqsave_rcu_node(rdp->mynode, flags);
+diff --git a/lib/nlattr.c b/lib/nlattr.c
+index 5fc1a5022..00ea20e67 100644
+--- a/lib/nlattr.c
++++ b/lib/nlattr.c
+@@ -67,11 +67,42 @@ static int validate_nla_bitfield32(const struct nlattr *nla,
+ 	return 0;
+ }
+ 
++static int nla_validate_array(const struct nlattr *head, int len, int maxtype,
++			      const struct nla_policy *policy,
++			      struct netlink_ext_ack *extack,
++			      unsigned int validate)
++{
++	const struct nlattr *entry;
++	int rem;
++
++	nla_for_each_attr(entry, head, len, rem) {
++		int ret;
++
++		if (nla_len(entry) == 0)
++			continue;
++
++		if (nla_len(entry) < NLA_HDRLEN) {
++			NL_SET_ERR_MSG_ATTR(extack, entry,
++					    "Array element too short");
++			return -ERANGE;
++		}
++
++		ret = __nla_validate(nla_data(entry), nla_len(entry),
++				     maxtype, policy, validate, extack);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int validate_nla(const struct nlattr *nla, int maxtype,
+-			const struct nla_policy *policy)
++			const struct nla_policy *policy, unsigned int validate,
++			struct netlink_ext_ack *extack)
+ {
+ 	const struct nla_policy *pt;
+ 	int minlen = 0, attrlen = nla_len(nla), type = nla_type(nla);
++	int err = -ERANGE;
+ 
+ 	if (type <= 0 || type > maxtype)
+ 		return 0;
+@@ -80,22 +111,45 @@ static int validate_nla(const struct nlattr *nla, int maxtype,
+ 
+ 	BUG_ON(pt->type > NLA_TYPE_MAX);
+ 
+-	if (nla_attr_len[pt->type] && attrlen != nla_attr_len[pt->type]) {
++	if ((nla_attr_len[pt->type] && attrlen != nla_attr_len[pt->type]) ||
++	    (pt->type == NLA_EXACT_LEN_WARN && attrlen != pt->len)) {
+ 		pr_warn_ratelimited("netlink: '%s': attribute type %d has an invalid length.\n",
+ 				    current->comm, type);
++		if (validate & NL_VALIDATE_STRICT_ATTRS) {
++			NL_SET_ERR_MSG_ATTR(extack, nla,
++					    "invalid attribute length");
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	switch (pt->type) {
++	case NLA_EXACT_LEN:
++		if (attrlen != pt->len)
++			goto out_err;
++		break;
++
++	case NLA_REJECT:
++		if (extack && pt->validation_data) {
++			NL_SET_BAD_ATTR(extack, nla);
++			extack->_msg = pt->validation_data;
++			return -EINVAL;
++		}
++		err = -EINVAL;
++		goto out_err;
++
+ 	case NLA_FLAG:
+ 		if (attrlen > 0)
+-			return -ERANGE;
++			goto out_err;
+ 		break;
+ 
+ 	case NLA_BITFIELD32:
+ 		if (attrlen != sizeof(struct nla_bitfield32))
+-			return -ERANGE;
++			goto out_err;
+ 
+-		return validate_nla_bitfield32(nla, pt->validation_data);
++		err = validate_nla_bitfield32(nla, pt->validation_data);
++		if (err)
++			goto out_err;
++		break;
+ 
+ 	case NLA_NUL_STRING:
+ 		if (pt->len)
+@@ -103,13 +157,15 @@ static int validate_nla(const struct nlattr *nla, int maxtype,
+ 		else
+ 			minlen = attrlen;
+ 
+-		if (!minlen || memchr(nla_data(nla), '\0', minlen) == NULL)
+-			return -EINVAL;
++		if (!minlen || memchr(nla_data(nla), '\0', minlen) == NULL) {
++			err = -EINVAL;
++			goto out_err;
++		}
+ 		/* fall through */
+ 
+ 	case NLA_STRING:
+ 		if (attrlen < 1)
+-			return -ERANGE;
++			goto out_err;
+ 
+ 		if (pt->len) {
+ 			char *buf = nla_data(nla);
+@@ -118,13 +174,13 @@ static int validate_nla(const struct nlattr *nla, int maxtype,
+ 				attrlen--;
+ 
+ 			if (attrlen > pt->len)
+-				return -ERANGE;
++				goto out_err;
+ 		}
+ 		break;
+ 
+ 	case NLA_BINARY:
+ 		if (pt->len && attrlen > pt->len)
+-			return -ERANGE;
++			goto out_err;
+ 		break;
+ 
+ 	case NLA_NESTED_COMPAT:
+@@ -144,53 +200,142 @@ static int validate_nla(const struct nlattr *nla, int maxtype,
+ 		 */
+ 		if (attrlen == 0)
+ 			break;
++		if (attrlen < NLA_HDRLEN)
++			goto out_err;
++		if (pt->validation_data) {
++			err = __nla_validate(nla_data(nla), nla_len(nla), pt->len,
++					     pt->validation_data, validate,
++					     extack);
++			if (err < 0) {
++				/*
++				 * return directly to preserve the inner
++				 * error message/attribute pointer
++				 */
++				return err;
++			}
++		}
++		break;
++	case NLA_NESTED_ARRAY:
++		/* a nested array attribute is allowed to be empty; if its not,
++		 * it must have a size of at least NLA_HDRLEN.
++		 */
++		if (attrlen == 0)
++			break;
++		if (attrlen < NLA_HDRLEN)
++			goto out_err;
++		if (pt->validation_data) {
++			int err;
++
++			err = nla_validate_array(nla_data(nla), nla_len(nla),
++						 pt->len, pt->validation_data,
++						 extack, validate);
++			if (err < 0) {
++				/*
++				 * return directly to preserve the inner
++				 * error message/attribute pointer
++				 */
++				return err;
++			}
++		}
++		break;
++
++	case NLA_UNSPEC:
++		if (validate & NL_VALIDATE_UNSPEC) {
++			NL_SET_ERR_MSG_ATTR(extack, nla,
++					    "Unsupported attribute");
++			return -EINVAL;
++		}
++		/* fall through */
++	case NLA_MIN_LEN:
++		if (attrlen < pt->len)
++			goto out_err;
++		break;
++
+ 	default:
+ 		if (pt->len)
+ 			minlen = pt->len;
+-		else if (pt->type != NLA_UNSPEC)
++		else
+ 			minlen = nla_attr_minlen[pt->type];
+ 
+ 		if (attrlen < minlen)
+-			return -ERANGE;
++			goto out_err;
++	}
++
++	return 0;
++out_err:
++	NL_SET_ERR_MSG_ATTR(extack, nla, "Attribute failed policy validation");
++	return err;
++}
++
++static int __nla_validate_parse(const struct nlattr *head, int len, int maxtype,
++				const struct nla_policy *policy,
++				unsigned int validate,
++				struct netlink_ext_ack *extack,
++				struct nlattr **tb)
++{
++	const struct nlattr *nla;
++	int rem;
++
++	if (tb)
++		memset(tb, 0, sizeof(struct nlattr *) * (maxtype + 1));
++
++	nla_for_each_attr(nla, head, len, rem) {
++		u16 type = nla_type(nla);
++
++		if (type == 0 || type > maxtype) {
++			if (validate & NL_VALIDATE_MAXTYPE) {
++				NL_SET_ERR_MSG(extack, "Unknown attribute type");
++				return -EINVAL;
++			}
++			continue;
++		}
++		if (policy) {
++			int err = validate_nla(nla, maxtype, policy,
++					       validate, extack);
++
++			if (err < 0)
++				return err;
++		}
++
++		if (tb)
++			tb[type] = (struct nlattr *)nla;
++	}
++
++	if (unlikely(rem > 0)) {
++		pr_warn_ratelimited("netlink: %d bytes leftover after parsing attributes in process `%s'.\n",
++				    rem, current->comm);
++		NL_SET_ERR_MSG(extack, "bytes leftover after parsing attributes");
++		if (validate & NL_VALIDATE_TRAILING)
++			return -EINVAL;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ /**
+- * nla_validate - Validate a stream of attributes
++ * __nla_validate - Validate a stream of attributes
+  * @head: head of attribute stream
+  * @len: length of attribute stream
+  * @maxtype: maximum attribute type to be expected
+  * @policy: validation policy
++ * @validate: validation strictness
+  * @extack: extended ACK report struct
+  *
+  * Validates all attributes in the specified attribute stream against the
+- * specified policy. Attributes with a type exceeding maxtype will be
+- * ignored. See documenation of struct nla_policy for more details.
++ * specified policy. Validation depends on the validate flags passed, see
++ * &enum netlink_validation for more details on that.
++ * See documenation of struct nla_policy for more details.
+  *
+  * Returns 0 on success or a negative error code.
+  */
+-int nla_validate(const struct nlattr *head, int len, int maxtype,
+-		 const struct nla_policy *policy,
+-		 struct netlink_ext_ack *extack)
++int __nla_validate(const struct nlattr *head, int len, int maxtype,
++		   const struct nla_policy *policy, unsigned int validate,
++		   struct netlink_ext_ack *extack)
+ {
+-	const struct nlattr *nla;
+-	int rem;
+-
+-	nla_for_each_attr(nla, head, len, rem) {
+-		int err = validate_nla(nla, maxtype, policy);
+-
+-		if (err < 0) {
+-			if (extack)
+-				extack->bad_attr = nla;
+-			return err;
+-		}
+-	}
+-
+-	return 0;
++	return __nla_validate_parse(head, len, maxtype, policy, validate,
++				    extack, NULL);
+ }
+-EXPORT_SYMBOL(nla_validate);
++EXPORT_SYMBOL(__nla_validate);
+ 
+ /**
+  * nla_policy_len - Determin the max. length of a policy
+@@ -222,55 +367,30 @@ nla_policy_len(const struct nla_policy *p, int n)
+ EXPORT_SYMBOL(nla_policy_len);
+ 
+ /**
+- * nla_parse - Parse a stream of attributes into a tb buffer
++ * __nla_parse - Parse a stream of attributes into a tb buffer
+  * @tb: destination array with maxtype+1 elements
+  * @maxtype: maximum attribute type to be expected
+  * @head: head of attribute stream
+  * @len: length of attribute stream
+  * @policy: validation policy
++ * @validate: validation strictness
++ * @extack: extended ACK pointer
+  *
+  * Parses a stream of attributes and stores a pointer to each attribute in
+- * the tb array accessible via the attribute type. Attributes with a type
+- * exceeding maxtype will be silently ignored for backwards compatibility
+- * reasons. policy may be set to NULL if no validation is required.
++ * the tb array accessible via the attribute type.
++ * Validation is controlled by the @validate parameter.
+  *
+  * Returns 0 on success or a negative error code.
+  */
+-int nla_parse(struct nlattr **tb, int maxtype, const struct nlattr *head,
+-	      int len, const struct nla_policy *policy,
+-	      struct netlink_ext_ack *extack)
++int __nla_parse(struct nlattr **tb, int maxtype,
++		const struct nlattr *head, int len,
++		const struct nla_policy *policy, unsigned int validate,
++		struct netlink_ext_ack *extack)
+ {
+-	const struct nlattr *nla;
+-	int rem, err;
+-
+-	memset(tb, 0, sizeof(struct nlattr *) * (maxtype + 1));
+-
+-	nla_for_each_attr(nla, head, len, rem) {
+-		u16 type = nla_type(nla);
+-
+-		if (type > 0 && type <= maxtype) {
+-			if (policy) {
+-				err = validate_nla(nla, maxtype, policy);
+-				if (err < 0) {
+-					NL_SET_ERR_MSG_ATTR(extack, nla,
+-							    "Attribute failed policy validation");
+-					goto errout;
+-				}
+-			}
+-
+-			tb[type] = (struct nlattr *)nla;
+-		}
+-	}
+-
+-	if (unlikely(rem > 0))
+-		pr_warn_ratelimited("netlink: %d bytes leftover after parsing attributes in process `%s'.\n",
+-				    rem, current->comm);
+-
+-	err = 0;
+-errout:
+-	return err;
++	return __nla_validate_parse(head, len, maxtype, policy, validate,
++				    extack, tb);
+ }
+-EXPORT_SYMBOL(nla_parse);
++EXPORT_SYMBOL(__nla_parse);
+ 
+ /**
+  * nla_find - Find a specific attribute in a stream of attributes
+diff --git a/mm/debug.c b/mm/debug.c
+index bd10aad85..d4b5dbecf 100644
+--- a/mm/debug.c
++++ b/mm/debug.c
+@@ -82,8 +82,8 @@ void __dump_page(struct page *page, const char *reason)
+ 		pr_alert("page dumped because: %s\n", reason);
+ 
+ #ifdef CONFIG_MEMCG
+-	if (!page_poisoned && page->mem_cgroup)
+-		pr_alert("page->mem_cgroup:%px\n", page->mem_cgroup);
++	if (!page_poisoned && page->memcg_data)
++		pr_alert("page's memcg:%lx\n", page->memcg_data);
+ #endif
+ }
+ 
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+index f7d2ffc20..2961b87cc 100644
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -11,6 +11,7 @@
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
+ #include <linux/memcontrol.h>
++#include "slab.h"
+ 
+ #ifdef CONFIG_MEMCG_KMEM
+ static LIST_HEAD(list_lrus);
+@@ -62,7 +63,7 @@ static __always_inline struct mem_cgroup *mem_cgroup_from_kmem(void *ptr)
+ 	if (!memcg_kmem_enabled())
+ 		return NULL;
+ 	page = virt_to_head_page(ptr);
+-	return page->mem_cgroup;
++	return memcg_from_slab_page(page);
+ }
+ 
+ static inline struct list_lru_one *
+diff --git a/mm/memory.c b/mm/memory.c
+index 9b4e1cddc..abce630c0 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -123,18 +123,6 @@ int randomize_va_space __read_mostly =
+ 					2;
+ #endif
+ 
+-#ifndef arch_faults_on_old_pte
+-static inline bool arch_faults_on_old_pte(void)
+-{
+-	/*
+-	 * Those arches which don't have hw access flag feature need to
+-	 * implement their own helper. By default, "true" means pagefault
+-	 * will be hit on old pte.
+-	 */
+-	return true;
+-}
+-#endif
+-
+ static int __init disable_randmaps(char *s)
+ {
+ 	randomize_va_space = 0;
+@@ -1009,8 +997,7 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 	unsigned long next;
+ 	unsigned long addr = vma->vm_start;
+ 	unsigned long end = vma->vm_end;
+-	unsigned long mmun_start;	/* For mmu_notifiers */
+-	unsigned long mmun_end;		/* For mmu_notifiers */
++	struct mmu_notifier_range range;
+ 	bool is_cow;
+ 	int ret;
+ 
+@@ -1044,11 +1031,12 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 	 * is_cow_mapping() returns true.
+ 	 */
+ 	is_cow = is_cow_mapping(vma->vm_flags);
+-	mmun_start = addr;
+-	mmun_end   = end;
+-	if (is_cow)
+-		mmu_notifier_invalidate_range_start(src_mm, mmun_start,
+-						    mmun_end);
++
++	if (is_cow) {
++		mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma,
++					src_mm, addr, end);
++		mmu_notifier_invalidate_range_start(&range);
++	}
+ 
+ 	ret = 0;
+ 	dst_pgd = pgd_offset(dst_mm, addr);
+@@ -1065,7 +1053,7 @@ int copy_page_range(struct mm_struct *dst_mm, struct mm_struct *src_mm,
+ 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
+ 
+ 	if (is_cow)
+-		mmu_notifier_invalidate_range_end(src_mm, mmun_start, mmun_end);
++		mmu_notifier_invalidate_range_end(&range);
+ 	return ret;
+ }
+ 
+@@ -1392,12 +1380,14 @@ void unmap_vmas(struct mmu_gather *tlb,
+ 		struct vm_area_struct *vma, unsigned long start_addr,
+ 		unsigned long end_addr)
+ {
+-	struct mm_struct *mm = vma->vm_mm;
++	struct mmu_notifier_range range;
+ 
+-	mmu_notifier_invalidate_range_start(mm, start_addr, end_addr);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma, vma->vm_mm,
++				start_addr, end_addr);
++	mmu_notifier_invalidate_range_start(&range);
+ 	for ( ; vma && vma->vm_start < end_addr; vma = vma->vm_next)
+ 		unmap_single_vma(tlb, vma, start_addr, end_addr, NULL);
+-	mmu_notifier_invalidate_range_end(mm, start_addr, end_addr);
++	mmu_notifier_invalidate_range_end(&range);
+ }
+ 
+ /**
+@@ -1411,18 +1401,19 @@ void unmap_vmas(struct mmu_gather *tlb,
+ void zap_page_range(struct vm_area_struct *vma, unsigned long start,
+ 		unsigned long size)
+ {
+-	struct mm_struct *mm = vma->vm_mm;
++	struct mmu_notifier_range range;
+ 	struct mmu_gather tlb;
+-	unsigned long end = start + size;
+ 
+ 	lru_add_drain();
+-	tlb_gather_mmu(&tlb, mm, start, end);
+-	update_hiwater_rss(mm);
+-	mmu_notifier_invalidate_range_start(mm, start, end);
+-	for ( ; vma && vma->vm_start < end; vma = vma->vm_next)
+-		unmap_single_vma(&tlb, vma, start, end, NULL);
+-	mmu_notifier_invalidate_range_end(mm, start, end);
+-	tlb_finish_mmu(&tlb, start, end);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma, vma->vm_mm,
++				start, start + size);
++	tlb_gather_mmu(&tlb, vma->vm_mm, start, range.end);
++	update_hiwater_rss(vma->vm_mm);
++	mmu_notifier_invalidate_range_start(&range);
++	for ( ; vma && vma->vm_start < range.end; vma = vma->vm_next)
++		unmap_single_vma(&tlb, vma, start, range.end, NULL);
++	mmu_notifier_invalidate_range_end(&range);
++	tlb_finish_mmu(&tlb, start, range.end);
+ }
+ 
+ /**
+@@ -1437,17 +1428,18 @@ void zap_page_range(struct vm_area_struct *vma, unsigned long start,
+ static void zap_page_range_single(struct vm_area_struct *vma, unsigned long address,
+ 		unsigned long size, struct zap_details *details)
+ {
+-	struct mm_struct *mm = vma->vm_mm;
++	struct mmu_notifier_range range;
+ 	struct mmu_gather tlb;
+-	unsigned long end = address + size;
+ 
+ 	lru_add_drain();
+-	tlb_gather_mmu(&tlb, mm, address, end);
+-	update_hiwater_rss(mm);
+-	mmu_notifier_invalidate_range_start(mm, address, end);
+-	unmap_single_vma(&tlb, vma, address, end, details);
+-	mmu_notifier_invalidate_range_end(mm, address, end);
+-	tlb_finish_mmu(&tlb, address, end);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma, vma->vm_mm,
++				address, address + size);
++	tlb_gather_mmu(&tlb, vma->vm_mm, address, range.end);
++	update_hiwater_rss(vma->vm_mm);
++	mmu_notifier_invalidate_range_start(&range);
++	unmap_single_vma(&tlb, vma, address, range.end, details);
++	mmu_notifier_invalidate_range_end(&range);
++	tlb_finish_mmu(&tlb, address, range.end);
+ }
+ 
+ /**
+@@ -1610,7 +1602,8 @@ static int insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+ 				goto out_unlock;
+ 			}
+ 			entry = pte_mkyoung(*pte);
+-			entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++			entry = maybe_mkwrite(pte_mkdirty(entry),
++							vma->vm_flags);
+ 			if (ptep_set_access_flags(vma, addr, pte, entry, 1))
+ 				update_mmu_cache(vma, addr, pte);
+ 		}
+@@ -1625,7 +1618,7 @@ static int insert_pfn(struct vm_area_struct *vma, unsigned long addr,
+ 
+ 	if (mkwrite) {
+ 		entry = pte_mkyoung(entry);
+-		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++		entry = maybe_mkwrite(pte_mkdirty(entry), vma->vm_flags);
+ 	}
+ 
+ 	set_pte_at(mm, addr, pte, entry);
+@@ -2179,7 +2172,7 @@ static inline bool cow_user_page(struct page *dst, struct page *src,
+ 	 * On architectures with software "accessed" bits, we would
+ 	 * take a double page fault, so mark it accessed here.
+ 	 */
+-	if (arch_faults_on_old_pte() && !pte_young(vmf->orig_pte)) {
++	if (!arch_has_hw_pte_young() && !pte_young(vmf->orig_pte)) {
+ 		pte_t entry;
+ 
+ 		vmf->pte = pte_offset_map_lock(mm, vmf->pmd, addr, &vmf->ptl);
+@@ -2368,7 +2361,7 @@ static inline void wp_page_reuse(struct vm_fault *vmf)
+ 
+ 	flush_cache_page(vma, vmf->address, pte_pfn(vmf->orig_pte));
+ 	entry = pte_mkyoung(vmf->orig_pte);
+-	entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++	entry = maybe_mkwrite(pte_mkdirty(entry), vmf->vma_flags);
+ 	if (ptep_set_access_flags(vma, vmf->address, vmf->pte, entry, 1))
+ 		update_mmu_cache(vma, vmf->address, vmf->pte);
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+@@ -2398,9 +2391,8 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	struct page *new_page = NULL;
+ 	pte_t entry;
+ 	int page_copied = 0;
+-	const unsigned long mmun_start = vmf->address & PAGE_MASK;
+-	const unsigned long mmun_end = mmun_start + PAGE_SIZE;
+ 	struct mem_cgroup *memcg;
++	struct mmu_notifier_range range;
+ 
+ 	if (unlikely(anon_vma_prepare(vma)))
+ 		goto oom;
+@@ -2435,7 +2427,10 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 
+ 	__SetPageUptodate(new_page);
+ 
+-	mmu_notifier_invalidate_range_start(mm, mmun_start, mmun_end);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, vma, mm,
++				vmf->address & PAGE_MASK,
++				(vmf->address & PAGE_MASK) + PAGE_SIZE);
++	mmu_notifier_invalidate_range_start(&range);
+ 
+ 	/*
+ 	 * Re-check the pte - we dropped the lock
+@@ -2452,8 +2447,9 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 			inc_mm_counter_fast(mm, MM_ANONPAGES);
+ 		}
+ 		flush_cache_page(vma, vmf->address, pte_pfn(vmf->orig_pte));
+-		entry = mk_pte(new_page, vma->vm_page_prot);
+-		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++		entry = mk_pte(new_page, vmf->vma_page_prot);
++		entry = pte_sw_mkyoung(entry);
++		entry = maybe_mkwrite(pte_mkdirty(entry), vmf->vma_flags);
+ 		/*
+ 		 * Clear the pte entry and flush it first, before updating the
+ 		 * pte with the new entry. This will avoid a race condition
+@@ -2512,13 +2508,13 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 	 * No need to double call mmu_notifier->invalidate_range() callback as
+ 	 * the above ptep_clear_flush_notify() did already call it.
+ 	 */
+-	mmu_notifier_invalidate_range_only_end(mm, mmun_start, mmun_end);
++	mmu_notifier_invalidate_range_only_end(&range);
+ 	if (old_page) {
+ 		/*
+ 		 * Don't let another task, with possibly unlocked vma,
+ 		 * keep the mlocked page.
+ 		 */
+-		if (page_copied && (vma->vm_flags & VM_LOCKED)) {
++		if (page_copied && (vmf->vma_flags & VM_LOCKED)) {
+ 			lock_page(old_page);	/* LRU manipulation */
+ 			if (PageMlocked(old_page))
+ 				munlock_vma_page(old_page);
+@@ -2552,7 +2548,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+  */
+ vm_fault_t finish_mkwrite_fault(struct vm_fault *vmf)
+ {
+-	WARN_ON_ONCE(!(vmf->vma->vm_flags & VM_SHARED));
++	WARN_ON_ONCE(!(vmf->vma_flags & VM_SHARED));
+ 	vmf->pte = pte_offset_map_lock(vmf->vma->vm_mm, vmf->pmd, vmf->address,
+ 				       &vmf->ptl);
+ 	/*
+@@ -2663,7 +2659,7 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
+ 		 * We should not cow pages in a shared writeable mapping.
+ 		 * Just mark the pages writable and/or call ops->pfn_mkwrite.
+ 		 */
+-		if ((vma->vm_flags & (VM_WRITE|VM_SHARED)) ==
++		if ((vmf->vma_flags & (VM_WRITE|VM_SHARED)) ==
+ 				     (VM_WRITE|VM_SHARED))
+ 			return wp_pfn_shared(vmf);
+ 
+@@ -2675,7 +2671,7 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
+ 	 * Take out anonymous pages first, anonymous shared vmas are
+ 	 * not dirty accountable.
+ 	 */
+-	if (PageAnon(vmf->page)) {
++	if (PageAnon(vmf->page) && !PageKsm(vmf->page)) {
+ 		int total_map_swapcount;
+ 		if (!trylock_page(vmf->page)) {
+ 			get_page(vmf->page);
+@@ -2707,7 +2703,7 @@ static vm_fault_t do_wp_page(struct vm_fault *vmf)
+ 			return VM_FAULT_WRITE;
+ 		}
+ 		unlock_page(vmf->page);
+-	} else if (unlikely((vma->vm_flags & (VM_WRITE|VM_SHARED)) ==
++	} else if (unlikely((vmf->vma_flags & (VM_WRITE|VM_SHARED)) ==
+ 					(VM_WRITE|VM_SHARED))) {
+ 		return wp_page_shared(vmf);
+ 	}
+@@ -3042,9 +3038,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 
+ 	inc_mm_counter_fast(vma->vm_mm, MM_ANONPAGES);
+ 	dec_mm_counter_fast(vma->vm_mm, MM_SWAPENTS);
+-	pte = mk_pte(page, vma->vm_page_prot);
++	pte = mk_pte(page, vmf->vma_page_prot);
+ 	if ((vmf->flags & FAULT_FLAG_WRITE) && reuse_swap_page(page, NULL)) {
+-		pte = maybe_mkwrite(pte_mkdirty(pte), vma);
++		pte = maybe_mkwrite(pte_mkdirty(pte), vmf->vma_flags);
+ 		vmf->flags &= ~FAULT_FLAG_WRITE;
+ 		ret |= VM_FAULT_WRITE;
+ 		exclusive = RMAP_EXCLUSIVE;
+@@ -3070,7 +3066,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 
+ 	swap_free(entry);
+ 	if (mem_cgroup_swap_full(page) ||
+-	    (vma->vm_flags & VM_LOCKED) || PageMlocked(page))
++	    (vmf->vma_flags & VM_LOCKED) || PageMlocked(page))
+ 		try_to_free_swap(page);
+ 	unlock_page(page);
+ 	if (page != swapcache && swapcache) {
+@@ -3127,7 +3123,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	pte_t entry;
+ 
+ 	/* File mapping without ->vm_ops ? */
+-	if (vma->vm_flags & VM_SHARED)
++	if (vmf->vma_flags & VM_SHARED)
+ 		return VM_FAULT_SIGBUS;
+ 
+ 	/*
+@@ -3151,7 +3147,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
+ 			!mm_forbids_zeropage(vma->vm_mm)) {
+ 		entry = pte_mkspecial(pfn_pte(my_zero_pfn(vmf->address),
+-						vma->vm_page_prot));
++						vmf->vma_page_prot));
+ 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
+ 				vmf->address, &vmf->ptl);
+ 		if (!pte_none(*vmf->pte))
+@@ -3185,8 +3181,9 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
+ 	 */
+ 	__SetPageUptodate(page);
+ 
+-	entry = mk_pte(page, vma->vm_page_prot);
+-	if (vma->vm_flags & VM_WRITE)
++	entry = mk_pte(page, vmf->vma_page_prot);
++	entry = pte_sw_mkyoung(entry);
++	if (vmf->vma_flags & VM_WRITE)
+ 		entry = pte_mkwrite(pte_mkdirty(entry));
+ 
+ 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, vmf->address,
+@@ -3411,7 +3408,7 @@ static vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
+ 	for (i = 0; i < HPAGE_PMD_NR; i++)
+ 		flush_icache_page(vma, page + i);
+ 
+-	entry = mk_huge_pmd(page, vma->vm_page_prot);
++	entry = mk_huge_pmd(page, vmf->vma_page_prot);
+ 	if (write)
+ 		entry = maybe_pmd_mkwrite(pmd_mkdirty(entry), vma);
+ 
+@@ -3485,11 +3482,12 @@ vm_fault_t alloc_set_pte(struct vm_fault *vmf, struct mem_cgroup *memcg,
+ 		return VM_FAULT_NOPAGE;
+ 
+ 	flush_icache_page(vma, page);
+-	entry = mk_pte(page, vma->vm_page_prot);
++	entry = mk_pte(page, vmf->vma_page_prot);
++	entry = pte_sw_mkyoung(entry);
+ 	if (write)
+-		entry = maybe_mkwrite(pte_mkdirty(entry), vma);
++		entry = maybe_mkwrite(pte_mkdirty(entry), vmf->vma_flags);
+ 	/* copy-on-write page */
+-	if (write && !(vma->vm_flags & VM_SHARED)) {
++	if (write && !(vmf->vma_flags & VM_SHARED)) {
+ 		inc_mm_counter_fast(vma->vm_mm, MM_ANONPAGES);
+ 		page_add_new_anon_rmap(page, vma, vmf->address, false);
+ 		mem_cgroup_commit_charge(page, memcg, false, false);
+@@ -3528,7 +3526,7 @@ vm_fault_t finish_fault(struct vm_fault *vmf)
+ 
+ 	/* Did we COW the page? */
+ 	if ((vmf->flags & FAULT_FLAG_WRITE) &&
+-	    !(vmf->vma->vm_flags & VM_SHARED))
++	    !(vmf->vma_flags & VM_SHARED))
+ 		page = vmf->cow_page;
+ 	else
+ 		page = vmf->page;
+@@ -3814,7 +3812,7 @@ static vm_fault_t do_fault(struct vm_fault *vmf)
+ 		}
+ 	} else if (!(vmf->flags & FAULT_FLAG_WRITE))
+ 		ret = do_read_fault(vmf);
+-	else if (!(vma->vm_flags & VM_SHARED))
++	else if (!(vmf->vma_flags & VM_SHARED))
+ 		ret = do_cow_fault(vmf);
+ 	else
+ 		ret = do_shared_fault(vmf);
+@@ -3871,7 +3869,7 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 	 * accessible ptes, some can allow access by kernel mode.
+ 	 */
+ 	pte = ptep_modify_prot_start(vma->vm_mm, vmf->address, vmf->pte);
+-	pte = pte_modify(pte, vma->vm_page_prot);
++	pte = pte_modify(pte, vmf->vma_page_prot);
+ 	pte = pte_mkyoung(pte);
+ 	if (was_writable)
+ 		pte = pte_mkwrite(pte);
+@@ -3905,7 +3903,7 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 	 * Flag if the page is shared between multiple address spaces. This
+ 	 * is later used when determining whether to group tasks together
+ 	 */
+-	if (page_mapcount(page) > 1 && (vma->vm_flags & VM_SHARED))
++	if (page_mapcount(page) > 1 && (vmf->vma_flags & VM_SHARED))
+ 		flags |= TNF_SHARED;
+ 
+ 	last_cpupid = page_cpupid_last(page);
+@@ -4097,6 +4095,8 @@ static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
+ 		.flags = flags,
+ 		.pgoff = linear_page_index(vma, address),
+ 		.gfp_mask = __get_fault_gfp_mask(vma),
++		.vma_flags = vma->vm_flags,
++		.vma_page_prot = vma->vm_page_prot,
+ 	};
+ 	unsigned int dirty = flags & FAULT_FLAG_WRITE;
+ 	struct mm_struct *mm = vma->vm_mm;
+@@ -4316,7 +4316,7 @@ int __pmd_alloc(struct mm_struct *mm, pud_t *pud, unsigned long address)
+ #endif /* __PAGETABLE_PMD_FOLDED */
+ 
+ static int __follow_pte_pmd(struct mm_struct *mm, unsigned long address,
+-			    unsigned long *start, unsigned long *end,
++			    struct mmu_notifier_range *range,
+ 			    pte_t **ptepp, pmd_t **pmdpp, spinlock_t **ptlp)
+ {
+ 	pgd_t *pgd;
+@@ -4344,10 +4344,11 @@ static int __follow_pte_pmd(struct mm_struct *mm, unsigned long address,
+ 		if (!pmdpp)
+ 			goto out;
+ 
+-		if (start && end) {
+-			*start = address & PMD_MASK;
+-			*end = *start + PMD_SIZE;
+-			mmu_notifier_invalidate_range_start(mm, *start, *end);
++		if (range) {
++			mmu_notifier_range_init(range, MMU_NOTIFY_UNMAP, 0,
++						NULL, mm, address & PMD_MASK,
++						(address & PMD_MASK) + PMD_SIZE);
++			mmu_notifier_invalidate_range_start(range);
+ 		}
+ 		*ptlp = pmd_lock(mm, pmd);
+ 		if (pmd_huge(*pmd)) {
+@@ -4355,17 +4356,18 @@ static int __follow_pte_pmd(struct mm_struct *mm, unsigned long address,
+ 			return 0;
+ 		}
+ 		spin_unlock(*ptlp);
+-		if (start && end)
+-			mmu_notifier_invalidate_range_end(mm, *start, *end);
++		if (range)
++			mmu_notifier_invalidate_range_end(range);
+ 	}
+ 
+ 	if (pmd_none(*pmd) || unlikely(pmd_bad(*pmd)))
+ 		goto out;
+ 
+-	if (start && end) {
+-		*start = address & PAGE_MASK;
+-		*end = *start + PAGE_SIZE;
+-		mmu_notifier_invalidate_range_start(mm, *start, *end);
++	if (range) {
++		mmu_notifier_range_init(range, MMU_NOTIFY_UNMAP, 0, NULL, mm,
++					address & PAGE_MASK,
++					(address & PAGE_MASK) + PAGE_SIZE);
++		mmu_notifier_invalidate_range_start(range);
+ 	}
+ 	ptep = pte_offset_map_lock(mm, pmd, address, ptlp);
+ 	if (!pte_present(*ptep))
+@@ -4374,8 +4376,8 @@ static int __follow_pte_pmd(struct mm_struct *mm, unsigned long address,
+ 	return 0;
+ unlock:
+ 	pte_unmap_unlock(ptep, *ptlp);
+-	if (start && end)
+-		mmu_notifier_invalidate_range_end(mm, *start, *end);
++	if (range)
++		mmu_notifier_invalidate_range_end(range);
+ out:
+ 	return -EINVAL;
+ }
+@@ -4387,20 +4389,20 @@ static inline int follow_pte(struct mm_struct *mm, unsigned long address,
+ 
+ 	/* (void) is needed to make gcc happy */
+ 	(void) __cond_lock(*ptlp,
+-			   !(res = __follow_pte_pmd(mm, address, NULL, NULL,
++			   !(res = __follow_pte_pmd(mm, address, NULL,
+ 						    ptepp, NULL, ptlp)));
+ 	return res;
+ }
+ 
+ int follow_pte_pmd(struct mm_struct *mm, unsigned long address,
+-			     unsigned long *start, unsigned long *end,
+-			     pte_t **ptepp, pmd_t **pmdpp, spinlock_t **ptlp)
++		   struct mmu_notifier_range *range,
++		   pte_t **ptepp, pmd_t **pmdpp, spinlock_t **ptlp)
+ {
+ 	int res;
+ 
+ 	/* (void) is needed to make gcc happy */
+ 	(void) __cond_lock(*ptlp,
+-			   !(res = __follow_pte_pmd(mm, address, start, end,
++			   !(res = __follow_pte_pmd(mm, address, range,
+ 						    ptepp, pmdpp, ptlp)));
+ 	return res;
+ }
+@@ -4658,7 +4660,7 @@ void __might_fault(const char *file, int line)
+ 	__might_sleep(file, line, 0);
+ #if defined(CONFIG_DEBUG_ATOMIC_SLEEP)
+ 	if (current->mm)
+-		might_lock_read(&current->mm->mmap_sem);
++		might_lock_read(&current->mm->mmap_lock);
+ #endif
+ }
+ EXPORT_SYMBOL(__might_fault);
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 7aad258b4..1ffd739e1 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -240,7 +240,7 @@ static bool remove_migration_pte(struct page *page, struct vm_area_struct *vma,
+ 		 */
+ 		entry = pte_to_swp_entry(*pvmw.pte);
+ 		if (is_write_migration_entry(entry))
+-			pte = maybe_mkwrite(pte, vma);
++			pte = maybe_mkwrite(pte, vma->vm_flags);
+ 
+ 		if (unlikely(is_zone_device_page(new))) {
+ 			if (is_device_private_page(new)) {
+@@ -2386,6 +2386,7 @@ static int migrate_vma_collect_pmd(pmd_t *pmdp,
+  */
+ static void migrate_vma_collect(struct migrate_vma *migrate)
+ {
++	struct mmu_notifier_range range;
+ 	struct mm_walk mm_walk = {
+ 		.pmd_entry = migrate_vma_collect_pmd,
+ 		.pte_hole = migrate_vma_collect_hole,
+@@ -2394,13 +2395,12 @@ static void migrate_vma_collect(struct migrate_vma *migrate)
+ 		.private = migrate,
+ 	};
+ 
+-	mmu_notifier_invalidate_range_start(mm_walk.mm,
+-					    migrate->start,
+-					    migrate->end);
++	mmu_notifier_range_init(&range, MMU_NOTIFY_UNMAP, 0, NULL, mm_walk.mm,
++				migrate->start,
++				migrate->end);
++	mmu_notifier_invalidate_range_start(&range);
+ 	walk_page_range(migrate->start, migrate->end, &mm_walk);
+-	mmu_notifier_invalidate_range_end(mm_walk.mm,
+-					  migrate->start,
+-					  migrate->end);
++	mmu_notifier_invalidate_range_end(&range);
+ 
+ 	migrate->end = migrate->start + (migrate->npages << PAGE_SHIFT);
+ }
+@@ -2781,9 +2781,8 @@ static void migrate_vma_pages(struct migrate_vma *migrate)
+ {
+ 	const unsigned long npages = migrate->npages;
+ 	const unsigned long start = migrate->start;
+-	struct vm_area_struct *vma = migrate->vma;
+-	struct mm_struct *mm = vma->vm_mm;
+-	unsigned long addr, i, mmu_start;
++	struct mmu_notifier_range range;
++	unsigned long addr, i;
+ 	bool notified = false;
+ 
+ 	for (i = 0, addr = start; i < npages; addr += PAGE_SIZE, i++) {
+@@ -2802,11 +2801,14 @@ static void migrate_vma_pages(struct migrate_vma *migrate)
+ 				continue;
+ 			}
+ 			if (!notified) {
+-				mmu_start = addr;
+ 				notified = true;
+-				mmu_notifier_invalidate_range_start(mm,
+-								mmu_start,
+-								migrate->end);
++
++				mmu_notifier_range_init(&range,
++							MMU_NOTIFY_UNMAP, 0,
++							NULL,
++							migrate->vma->vm_mm,
++							addr, migrate->end);
++				mmu_notifier_invalidate_range_start(&range);
+ 			}
+ 			migrate_vma_insert_page(migrate, addr, newpage,
+ 						&migrate->src[i],
+@@ -2847,8 +2849,7 @@ static void migrate_vma_pages(struct migrate_vma *migrate)
+ 	 * did already call it.
+ 	 */
+ 	if (notified)
+-		mmu_notifier_invalidate_range_only_end(mm, mmu_start,
+-						       migrate->end);
++		mmu_notifier_invalidate_range_only_end(&range);
+ }
+ 
+ /*
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 2696fa840..dcb3cd28f 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -74,10 +74,6 @@
+ #include <asm/div64.h>
+ #include "internal.h"
+ 
+-#if defined(CONFIG_DMAUSER_PAGES)
+-#include <mt-plat/aee.h>
+-#endif
+-
+ /* prevent >1 _updater_ of zone percpu pageset ->high and ->batch fields */
+ static DEFINE_MUTEX(pcp_batch_high_lock);
+ #define MIN_PERCPU_PAGELIST_FRACTION	(8)
+@@ -979,7 +975,7 @@ static inline bool page_expected_state(struct page *page,
+ 	if (unlikely((unsigned long)page->mapping |
+ 			page_ref_count(page) |
+ #ifdef CONFIG_MEMCG
+-			(unsigned long)page->mem_cgroup |
++			(unsigned long)page_memcg(page) |
+ #endif
+ 			(page->flags & check_flags)))
+ 		return false;
+@@ -1006,7 +1002,7 @@ static void free_pages_check_bad(struct page *page)
+ 		bad_flags = PAGE_FLAGS_CHECK_AT_FREE;
+ 	}
+ #ifdef CONFIG_MEMCG
+-	if (unlikely(page->mem_cgroup))
++	if (unlikely(page_memcg(page)))
+ 		bad_reason = "page still charged to cgroup";
+ #endif
+ 	bad_page(page, bad_reason, bad_flags);
+@@ -1116,8 +1112,8 @@ static __always_inline bool free_pages_prepare(struct page *page,
+ 	}
+ 	if (PageMappingFlags(page))
+ 		page->mapping = NULL;
+-	if (memcg_kmem_enabled() && PageKmemcg(page))
+-		memcg_kmem_uncharge(page, order);
++	if (memcg_kmem_enabled() && PageMemcgKmem(page))
++		__memcg_kmem_uncharge_page(page, order);
+ 	if (check_free)
+ 		bad += free_pages_check(page);
+ 	if (bad)
+@@ -1946,7 +1942,7 @@ static void check_new_page_bad(struct page *page)
+ 		bad_flags = PAGE_FLAGS_CHECK_AT_PREP;
+ 	}
+ #ifdef CONFIG_MEMCG
+-	if (unlikely(page->mem_cgroup))
++	if (unlikely(page_memcg(page)))
+ 		bad_reason = "page still charged to cgroup";
+ #endif
+ 	bad_page(page, bad_reason, bad_flags);
+@@ -4358,6 +4354,20 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
+ 			if (compact_result == COMPACT_DEFERRED)
+ 				goto nopage;
+ 
++			/*
++			 * THP page faults may attempt local node only first,
++			 * but are then allowed to only compact, not reclaim,
++			 * see alloc_pages_mpol().
++			 *
++			 * Compaction can fail for other reasons than those
++			 * checked above and we don't want such THP allocations
++			 * to put reclaim pressure on a single node in a
++			 * situation where other nodes might have plenty of
++			 * available memory.
++			 */
++			if (gfp_mask & __GFP_THISNODE)
++				goto nopage;
++
+ 			/*
+ 			 * Looks like reclaim/compaction is worth trying, but
+ 			 * sync compaction could be very expensive, so keep
+@@ -4586,9 +4596,6 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
+ {
+ 	struct page *page;
+ 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
+-#ifdef CONFIG_DMAUSER_PAGES
+-	static bool __section(.data.unlikely) __dmawarned;
+-#endif
+ 	gfp_t alloc_mask; /* The gfp_t that was actually used for allocation */
+ 	struct alloc_context ac = { };
+ 
+@@ -4633,25 +4640,13 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
+ 
+ out:
+ 	if (memcg_kmem_enabled() && (gfp_mask & __GFP_ACCOUNT) && page &&
+-	    unlikely(memcg_kmem_charge(page, gfp_mask, order) != 0)) {
++	    unlikely(__memcg_kmem_charge_page(page, gfp_mask, order) != 0)) {
+ 		__free_pages(page, order);
+ 		page = NULL;
+ 	}
+ 
+ 	trace_mm_page_alloc(page, order, alloc_mask, ac.migratetype);
+-#if defined(CONFIG_DMAUSER_PAGES)
+-	/*
+-	 * make sure DMA pages cannot be allocated to non-GFP_DMA users
+-	 */
+-	if (page && !(gfp_mask & GFP_DMA) &&
+-			(page_zonenum(page) == OPT_ZONE_DMA)) {
+-		if (unlikely(!__dmawarned)) {
+-			__dmawarned = true;
+-			aee_kernel_warning("large memory",
+-					"out of high-end memory");
+-		}
+-	}
+-#endif
++
+ 	return page;
+ }
+ EXPORT_SYMBOL(__alloc_pages_nodemask);
+diff --git a/mm/slab.h b/mm/slab.h
+index 77a1a26f2..b3ee6376d 100644
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -172,6 +172,7 @@ int __kmem_cache_shutdown(struct kmem_cache *);
+ void __kmem_cache_release(struct kmem_cache *);
+ int __kmem_cache_shrink(struct kmem_cache *);
+ void __kmemcg_cache_deactivate(struct kmem_cache *s);
++void __kmemcg_cache_deactivate_after_rcu(struct kmem_cache *s);
+ void slab_kmem_cache_release(struct kmem_cache *);
+ 
+ struct seq_file;
+@@ -204,6 +205,12 @@ ssize_t slabinfo_write(struct file *file, const char __user *buffer,
+ void __kmem_cache_free_bulk(struct kmem_cache *, size_t, void **);
+ int __kmem_cache_alloc_bulk(struct kmem_cache *, gfp_t, size_t, void **);
+ 
++static inline int cache_vmstat_idx(struct kmem_cache *s)
++{
++	return (s->flags & SLAB_RECLAIM_ACCOUNT) ?
++		NR_SLAB_RECLAIMABLE : NR_SLAB_UNRECLAIMABLE;
++}
++
+ #ifdef CONFIG_MEMCG_KMEM
+ 
+ /* List of all root caches. */
+@@ -241,31 +248,6 @@ static inline const char *cache_name(struct kmem_cache *s)
+ 	return s->name;
+ }
+ 
+-/*
+- * Note, we protect with RCU only the memcg_caches array, not per-memcg caches.
+- * That said the caller must assure the memcg's cache won't go away by either
+- * taking a css reference to the owner cgroup, or holding the slab_mutex.
+- */
+-static inline struct kmem_cache *
+-cache_from_memcg_idx(struct kmem_cache *s, int idx)
+-{
+-	struct kmem_cache *cachep;
+-	struct memcg_cache_array *arr;
+-
+-	rcu_read_lock();
+-	arr = rcu_dereference(s->memcg_params.memcg_caches);
+-
+-	/*
+-	 * Make sure we will access the up-to-date value. The code updating
+-	 * memcg_caches issues a write barrier to match this (see
+-	 * memcg_create_kmem_cache()).
+-	 */
+-	cachep = READ_ONCE(arr->entries[idx]);
+-	rcu_read_unlock();
+-
+-	return cachep;
+-}
+-
+ static inline struct kmem_cache *memcg_root_cache(struct kmem_cache *s)
+ {
+ 	if (is_root_cache(s))
+@@ -273,29 +255,96 @@ static inline struct kmem_cache *memcg_root_cache(struct kmem_cache *s)
+ 	return s->memcg_params.root_cache;
+ }
+ 
++/*
++ * Expects a pointer to a slab page. Please note, that PageSlab() check
++ * isn't sufficient, as it returns true also for tail compound slab pages,
++ * which do not have slab_cache pointer set.
++ * So this function assumes that the page can pass PageSlab() && !PageTail()
++ * check.
++ *
++ * The kmem_cache can be reparented asynchronously. The caller must ensure
++ * the memcg lifetime, e.g. by taking rcu_read_lock() or cgroup_mutex.
++ */
++static inline struct mem_cgroup *memcg_from_slab_page(struct page *page)
++{
++	struct kmem_cache *s;
++
++	s = READ_ONCE(page->slab_cache);
++	if (s && !is_root_cache(s))
++		return READ_ONCE(s->memcg_params.memcg);
++
++	return NULL;
++}
++
++/*
++ * Charge the slab page belonging to the non-root kmem_cache.
++ * Can be called for non-root kmem_caches only.
++ */
+ static __always_inline int memcg_charge_slab(struct page *page,
+ 					     gfp_t gfp, int order,
+ 					     struct kmem_cache *s)
+ {
+-	if (!memcg_kmem_enabled())
+-		return 0;
+-	if (is_root_cache(s))
++	unsigned int nr_pages = 1 << order;
++	struct mem_cgroup *memcg;
++	struct lruvec *lruvec;
++	int ret;
++
++	rcu_read_lock();
++	memcg = READ_ONCE(s->memcg_params.memcg);
++	while (memcg && !css_tryget_online(&memcg->css))
++		memcg = parent_mem_cgroup(memcg);
++	rcu_read_unlock();
++
++	if (unlikely(!memcg || mem_cgroup_is_root(memcg))) {
++		mod_node_page_state(page_pgdat(page), cache_vmstat_idx(s),
++				    nr_pages);
++		percpu_ref_get_many(&s->memcg_params.refcnt, nr_pages);
+ 		return 0;
+-	return memcg_kmem_charge_memcg(page, gfp, order, s->memcg_params.memcg);
++	}
++
++	ret = memcg_kmem_charge(memcg, gfp, nr_pages);
++	if (ret)
++		goto out;
++
++	lruvec = mem_cgroup_lruvec(page_pgdat(page), memcg);
++	mod_lruvec_state(lruvec, cache_vmstat_idx(s), nr_pages);
++
++	/* transer try_charge() page references to kmem_cache */
++	percpu_ref_get_many(&s->memcg_params.refcnt, nr_pages);
++	css_put_many(&memcg->css, nr_pages);
++out:
++	css_put(&memcg->css);
++	return ret;
+ }
+ 
++/*
++ * Uncharge a slab page belonging to a non-root kmem_cache.
++ * Can be called for non-root kmem_caches only.
++ */
+ static __always_inline void memcg_uncharge_slab(struct page *page, int order,
+ 						struct kmem_cache *s)
+ {
+-	if (!memcg_kmem_enabled())
+-		return;
+-	memcg_kmem_uncharge(page, order);
++	unsigned int nr_pages = 1 << order;
++	struct mem_cgroup *memcg;
++	struct lruvec *lruvec;
++
++	rcu_read_lock();
++	memcg = READ_ONCE(s->memcg_params.memcg);
++	if (likely(!mem_cgroup_is_root(memcg))) {
++		lruvec = mem_cgroup_lruvec(page_pgdat(page), memcg);
++		mod_lruvec_state(lruvec, cache_vmstat_idx(s), -nr_pages);
++		memcg_kmem_uncharge(memcg, nr_pages);
++	} else {
++		mod_node_page_state(page_pgdat(page), cache_vmstat_idx(s),
++				    -nr_pages);
++	}
++	rcu_read_unlock();
++
++	percpu_ref_put_many(&s->memcg_params.refcnt, nr_pages);
+ }
+ 
+ extern void slab_init_memcg_params(struct kmem_cache *);
+-extern void memcg_link_cache(struct kmem_cache *s);
+-extern void slab_deactivate_memcg_cache_rcu_sched(struct kmem_cache *s,
+-				void (*deact_fn)(struct kmem_cache *));
++extern void memcg_link_cache(struct kmem_cache *s, struct mem_cgroup *memcg);
+ 
+ #else /* CONFIG_MEMCG_KMEM */
+ 
+@@ -314,7 +363,7 @@ static inline bool is_root_cache(struct kmem_cache *s)
+ static inline bool slab_equal_or_root(struct kmem_cache *s,
+ 				      struct kmem_cache *p)
+ {
+-	return true;
++	return s == p;
+ }
+ 
+ static inline const char *cache_name(struct kmem_cache *s)
+@@ -322,15 +371,14 @@ static inline const char *cache_name(struct kmem_cache *s)
+ 	return s->name;
+ }
+ 
+-static inline struct kmem_cache *
+-cache_from_memcg_idx(struct kmem_cache *s, int idx)
++static inline struct kmem_cache *memcg_root_cache(struct kmem_cache *s)
+ {
+-	return NULL;
++	return s;
+ }
+ 
+-static inline struct kmem_cache *memcg_root_cache(struct kmem_cache *s)
++static inline struct mem_cgroup *memcg_from_slab_page(struct page *page)
+ {
+-	return s;
++	return NULL;
+ }
+ 
+ static inline int memcg_charge_slab(struct page *page, gfp_t gfp, int order,
+@@ -348,16 +396,52 @@ static inline void slab_init_memcg_params(struct kmem_cache *s)
+ {
+ }
+ 
+-static inline void memcg_link_cache(struct kmem_cache *s)
++static inline void memcg_link_cache(struct kmem_cache *s,
++				    struct mem_cgroup *memcg)
+ {
+ }
+ 
+ #endif /* CONFIG_MEMCG_KMEM */
+ 
++static inline struct kmem_cache *virt_to_cache(const void *obj)
++{
++	struct page *page;
++
++	page = virt_to_head_page(obj);
++	if (WARN_ONCE(!PageSlab(page), "%s: Object is not a Slab page!\n",
++					__func__))
++		return NULL;
++	return page->slab_cache;
++}
++
++static __always_inline int charge_slab_page(struct page *page,
++					    gfp_t gfp, int order,
++					    struct kmem_cache *s)
++{
++	if (is_root_cache(s)) {
++		mod_node_page_state(page_pgdat(page), cache_vmstat_idx(s),
++				    1 << order);
++		return 0;
++	}
++
++	return memcg_charge_slab(page, gfp, order, s);
++}
++
++static __always_inline void uncharge_slab_page(struct page *page, int order,
++					       struct kmem_cache *s)
++{
++	if (is_root_cache(s)) {
++		mod_node_page_state(page_pgdat(page), cache_vmstat_idx(s),
++				    -(1 << order));
++		return;
++	}
++
++	memcg_uncharge_slab(page, order, s);
++}
++
+ static inline struct kmem_cache *cache_from_obj(struct kmem_cache *s, void *x)
+ {
+ 	struct kmem_cache *cachep;
+-	struct page *page;
+ 
+ 	/*
+ 	 * When kmemcg is not being used, both assignments should return the
+@@ -367,18 +451,15 @@ static inline struct kmem_cache *cache_from_obj(struct kmem_cache *s, void *x)
+ 	 * will also be a constant.
+ 	 */
+ 	if (!memcg_kmem_enabled() &&
++	    !IS_ENABLED(CONFIG_SLAB_FREELIST_HARDENED) &&
+ 	    !unlikely(s->flags & SLAB_CONSISTENCY_CHECKS))
+ 		return s;
+ 
+-	page = virt_to_head_page(x);
+-	cachep = page->slab_cache;
+-	if (slab_equal_or_root(cachep, s))
+-		return cachep;
+-
+-	pr_err("%s: Wrong slab cache. %s but object is from %s\n",
+-	       __func__, s->name, cachep->name);
+-	WARN_ON_ONCE(1);
+-	return s;
++	cachep = virt_to_cache(x);
++	WARN_ONCE(cachep && !slab_equal_or_root(cachep, s),
++		  "%s: Wrong slab cache. %s but object is from %s\n",
++		  __func__, s->name, cachep->name);
++	return cachep;
+ }
+ 
+ static inline size_t slab_ksize(const struct kmem_cache *s)
+diff --git a/net/8021q/vlan_netlink.c b/net/8021q/vlan_netlink.c
+index 6e78a386f..607e702b0 100644
+--- a/net/8021q/vlan_netlink.c
++++ b/net/8021q/vlan_netlink.c
+@@ -35,8 +35,8 @@ static inline int vlan_validate_qos_map(struct nlattr *attr)
+ {
+ 	if (!attr)
+ 		return 0;
+-	return nla_validate_nested(attr, IFLA_VLAN_QOS_MAX, vlan_map_policy,
+-				   NULL);
++	return nla_validate_nested_deprecated(attr, IFLA_VLAN_QOS_MAX,
++					      vlan_map_policy, NULL);
+ }
+ 
+ static int vlan_validate(struct nlattr *tb[], struct nlattr *data[],
+@@ -240,7 +240,7 @@ static int vlan_fill_info(struct sk_buff *skb, const struct net_device *dev)
+ 			goto nla_put_failure;
+ 	}
+ 	if (vlan->nr_ingress_mappings) {
+-		nest = nla_nest_start(skb, IFLA_VLAN_INGRESS_QOS);
++		nest = nla_nest_start_noflag(skb, IFLA_VLAN_INGRESS_QOS);
+ 		if (nest == NULL)
+ 			goto nla_put_failure;
+ 
+@@ -258,7 +258,7 @@ static int vlan_fill_info(struct sk_buff *skb, const struct net_device *dev)
+ 	}
+ 
+ 	if (vlan->nr_egress_mappings) {
+-		nest = nla_nest_start(skb, IFLA_VLAN_EGRESS_QOS);
++		nest = nla_nest_start_noflag(skb, IFLA_VLAN_EGRESS_QOS);
+ 		if (nest == NULL)
+ 			goto nla_put_failure;
+ 
+diff --git a/net/ipv4/ip_tunnel_core.c b/net/ipv4/ip_tunnel_core.c
+index e36d10285..7df607d08 100644
+--- a/net/ipv4/ip_tunnel_core.c
++++ b/net/ipv4/ip_tunnel_core.c
+@@ -231,7 +231,7 @@ static const struct nla_policy ip_tun_policy[LWTUNNEL_IP_MAX + 1] = {
+ 	[LWTUNNEL_IP_FLAGS]	= { .type = NLA_U16 },
+ };
+ 
+-static int ip_tun_build_state(struct nlattr *attr,
++static int ip_tun_build_state(struct net *net, struct nlattr *attr,
+ 			      unsigned int family, const void *cfg,
+ 			      struct lwtunnel_state **ts,
+ 			      struct netlink_ext_ack *extack)
+@@ -241,8 +241,8 @@ static int ip_tun_build_state(struct nlattr *attr,
+ 	struct nlattr *tb[LWTUNNEL_IP_MAX + 1];
+ 	int err;
+ 
+-	err = nla_parse_nested(tb, LWTUNNEL_IP_MAX, attr, ip_tun_policy,
+-			       extack);
++	err = nla_parse_nested_deprecated(tb, LWTUNNEL_IP_MAX, attr,
++					  ip_tun_policy, extack);
+ 	if (err < 0)
+ 		return err;
+ 
+@@ -330,7 +330,7 @@ static const struct nla_policy ip6_tun_policy[LWTUNNEL_IP6_MAX + 1] = {
+ 	[LWTUNNEL_IP6_FLAGS]		= { .type = NLA_U16 },
+ };
+ 
+-static int ip6_tun_build_state(struct nlattr *attr,
++static int ip6_tun_build_state(struct net *net, struct nlattr *attr,
+ 			       unsigned int family, const void *cfg,
+ 			       struct lwtunnel_state **ts,
+ 			       struct netlink_ext_ack *extack)
+@@ -340,8 +340,8 @@ static int ip6_tun_build_state(struct nlattr *attr,
+ 	struct nlattr *tb[LWTUNNEL_IP6_MAX + 1];
+ 	int err;
+ 
+-	err = nla_parse_nested(tb, LWTUNNEL_IP6_MAX, attr, ip6_tun_policy,
+-			       extack);
++	err = nla_parse_nested_deprecated(tb, LWTUNNEL_IP6_MAX, attr,
++					  ip6_tun_policy, extack);
+ 	if (err < 0)
+ 		return err;
+ 
+diff --git a/net/ipv4/ipmr.c b/net/ipv4/ipmr.c
+index 8c853c516..87483e44b 100644
+--- a/net/ipv4/ipmr.c
++++ b/net/ipv4/ipmr.c
+@@ -66,7 +66,7 @@
+ #include <net/netlink.h>
+ #include <net/fib_rules.h>
+ #include <linux/netconf.h>
+-#include <net/nexthop.h>
++#include <net/rtnh.h>
+ #include <net/switchdev.h>
+ 
+ #include <linux/nospec.h>
+@@ -1464,7 +1464,7 @@ int ip_mroute_setsockopt(struct sock *sk, int optname, char __user *optval,
+ 	case MRT_ADD_MFC:
+ 	case MRT_DEL_MFC:
+ 		parent = -1;
+-		/* fall through */
++		fallthrough;
+ 	case MRT_ADD_MFC_PROXY:
+ 	case MRT_DEL_MFC_PROXY:
+ 		if (optlen != sizeof(mfc)) {
+@@ -2484,8 +2484,8 @@ static int ipmr_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,
+ 	u32 tableid;
+ 	int err;
+ 
+-	err = nlmsg_parse(nlh, sizeof(*rtm), tb, RTA_MAX,
+-			  rtm_ipv4_policy, extack);
++	err = nlmsg_parse_deprecated(nlh, sizeof(*rtm), tb, RTA_MAX,
++				     rtm_ipv4_policy, extack);
+ 	if (err < 0)
+ 		goto errout;
+ 
+@@ -2534,6 +2534,17 @@ static int ipmr_rtm_getroute(struct sk_buff *in_skb, struct nlmsghdr *nlh,
+ 
+ static int ipmr_rtm_dumproute(struct sk_buff *skb, struct netlink_callback *cb)
+ {
++	struct fib_dump_filter filter = {};
++
++	if (cb->strict_check) {
++		int err;
++
++		err = ip_valid_fib_dump_req(sock_net(skb->sk), cb->nlh,
++					    &filter, cb);
++		if (err < 0)
++			return err;
++	}
++
+ 	return mr_rtm_dumproute(skb, cb, ipmr_mr_table_iter,
+ 				_ipmr_fill_mroute, &mfc_unres_lock);
+ }
+@@ -2584,8 +2595,8 @@ static int rtm_to_ipmr_mfcc(struct net *net, struct nlmsghdr *nlh,
+ 	struct rtmsg *rtm;
+ 	int ret, rem;
+ 
+-	ret = nlmsg_validate(nlh, sizeof(*rtm), RTA_MAX, rtm_ipmr_policy,
+-			     extack);
++	ret = nlmsg_validate_deprecated(nlh, sizeof(*rtm), RTA_MAX,
++					rtm_ipmr_policy, extack);
+ 	if (ret < 0)
+ 		goto out;
+ 	rtm = nlmsg_data(nlh);
+@@ -2693,7 +2704,7 @@ static bool ipmr_fill_vif(struct mr_table *mrt, u32 vifid, struct sk_buff *skb)
+ 		return true;
+ 
+ 	vif = &mrt->vif_table[vifid];
+-	vif_nest = nla_nest_start(skb, IPMRA_VIF);
++	vif_nest = nla_nest_start_noflag(skb, IPMRA_VIF);
+ 	if (!vif_nest)
+ 		return false;
+ 	if (nla_put_u32(skb, IPMRA_VIFA_IFINDEX, vif->dev->ifindex) ||
+@@ -2745,7 +2756,7 @@ static int ipmr_rtm_dumplink(struct sk_buff *skb, struct netlink_callback *cb)
+ 		memset(hdr, 0, sizeof(*hdr));
+ 		hdr->ifi_family = RTNL_FAMILY_IPMR;
+ 
+-		af = nla_nest_start(skb, IFLA_AF_SPEC);
++		af = nla_nest_start_noflag(skb, IFLA_AF_SPEC);
+ 		if (!af) {
+ 			nlmsg_cancel(skb, nlh);
+ 			goto out;
+@@ -2756,7 +2767,7 @@ static int ipmr_rtm_dumplink(struct sk_buff *skb, struct netlink_callback *cb)
+ 			goto out;
+ 		}
+ 
+-		vifs = nla_nest_start(skb, IPMRA_TABLE_VIFS);
++		vifs = nla_nest_start_noflag(skb, IPMRA_TABLE_VIFS);
+ 		if (!vifs) {
+ 			nla_nest_end(skb, af);
+ 			nlmsg_end(skb, nlh);
+diff --git a/net/ipv6/mcast.c b/net/ipv6/mcast.c
+index 3d0484011..fb92968e2 100644
+--- a/net/ipv6/mcast.c
++++ b/net/ipv6/mcast.c
+@@ -118,10 +118,25 @@ int sysctl_mld_qrv __read_mostly = MLD_QRV_DEFAULT;
+  */
+ 
+ #define for_each_pmc_rcu(np, pmc)				\
+-	for (pmc = rcu_dereference(np->ipv6_mc_list);		\
+-	     pmc != NULL;					\
++	for (pmc = rcu_dereference((np)->ipv6_mc_list);		\
++	     pmc;						\
+ 	     pmc = rcu_dereference(pmc->next))
+ 
++#define for_each_psf_rtnl(mc, psf)				\
++	for (psf = rtnl_dereference((mc)->mca_sources);		\
++	     psf;						\
++	     psf = rtnl_dereference(psf->sf_next))
++
++#define for_each_psf_rcu(mc, psf)				\
++	for (psf = rcu_dereference((mc)->mca_sources);		\
++	     psf;						\
++	     psf = rcu_dereference(psf->sf_next))
++
++#define for_each_psf_tomb(mc, psf)				\
++	for (psf = rtnl_dereference((mc)->mca_tomb);		\
++	     psf;						\
++	     psf = rtnl_dereference(psf->sf_next))
++
+ static int unsolicited_report_interval(struct inet6_dev *idev)
+ {
+ 	int iv;
+@@ -752,10 +767,14 @@ static void mld_add_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
+ 	if (pmc->mca_sfmode == MCAST_INCLUDE) {
+ 		struct ip6_sf_list *psf;
+ 
+-		pmc->mca_tomb = im->mca_tomb;
+-		pmc->mca_sources = im->mca_sources;
+-		im->mca_tomb = im->mca_sources = NULL;
+-		for (psf = pmc->mca_sources; psf; psf = psf->sf_next)
++		rcu_assign_pointer(pmc->mca_tomb,
++				   rtnl_dereference(im->mca_tomb));
++		rcu_assign_pointer(pmc->mca_sources,
++				   rtnl_dereference(im->mca_sources));
++		RCU_INIT_POINTER(im->mca_tomb, NULL);
++		RCU_INIT_POINTER(im->mca_sources, NULL);
++
++		for_each_psf_rtnl(pmc, psf)
+ 			psf->sf_crcount = pmc->mca_crcount;
+ 	}
+ 	spin_unlock_bh(&im->mca_lock);
+@@ -768,9 +787,9 @@ static void mld_add_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
+ 
+ static void mld_del_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
+ {
+-	struct ifmcaddr6 *pmc, *pmc_prev;
+-	struct ip6_sf_list *psf;
++	struct ip6_sf_list *psf, *sources, *tomb;
+ 	struct in6_addr *pmca = &im->mca_addr;
++	struct ifmcaddr6 *pmc, *pmc_prev;
+ 
+ 	spin_lock_bh(&idev->mc_lock);
+ 	pmc_prev = NULL;
+@@ -791,9 +810,16 @@ static void mld_del_delrec(struct inet6_dev *idev, struct ifmcaddr6 *im)
+ 	if (pmc) {
+ 		im->idev = pmc->idev;
+ 		if (im->mca_sfmode == MCAST_INCLUDE) {
+-			swap(im->mca_tomb, pmc->mca_tomb);
+-			swap(im->mca_sources, pmc->mca_sources);
+-			for (psf = im->mca_sources; psf; psf = psf->sf_next)
++			tomb = rcu_replace_pointer(im->mca_tomb,
++						   rtnl_dereference(pmc->mca_tomb),
++						   lockdep_rtnl_is_held());
++			rcu_assign_pointer(pmc->mca_tomb, tomb);
++
++			sources = rcu_replace_pointer(im->mca_sources,
++						      rtnl_dereference(pmc->mca_sources),
++						      lockdep_rtnl_is_held());
++			rcu_assign_pointer(pmc->mca_sources, sources);
++			for_each_psf_rtnl(im, psf)
+ 				psf->sf_crcount = idev->mc_qrv;
+ 		} else {
+ 			im->mca_crcount = idev->mc_qrv;
+@@ -827,12 +853,12 @@ static void mld_clear_delrec(struct inet6_dev *idev)
+ 		struct ip6_sf_list *psf, *psf_next;
+ 
+ 		spin_lock_bh(&pmc->mca_lock);
+-		psf = pmc->mca_tomb;
+-		pmc->mca_tomb = NULL;
++		psf = rtnl_dereference(pmc->mca_tomb);
++		RCU_INIT_POINTER(pmc->mca_tomb, NULL);
+ 		spin_unlock_bh(&pmc->mca_lock);
+ 		for (; psf; psf = psf_next) {
+-			psf_next = psf->sf_next;
+-			kfree(psf);
++			psf_next = rtnl_dereference(psf->sf_next);
++			kfree_rcu(psf, rcu);
+ 		}
+ 	}
+ 	read_unlock_bh(&idev->lock);
+@@ -1012,7 +1038,7 @@ bool ipv6_chk_mcast_addr(struct net_device *dev, const struct in6_addr *group,
+ 				struct ip6_sf_list *psf;
+ 
+ 				spin_lock_bh(&mc->mca_lock);
+-				for (psf = mc->mca_sources; psf; psf = psf->sf_next) {
++				for_each_psf_rcu(mc, psf) {
+ 					if (ipv6_addr_equal(&psf->sf_addr, src_addr))
+ 						break;
+ 				}
+@@ -1037,8 +1063,10 @@ static void mld_gq_start_timer(struct inet6_dev *idev)
+ 	unsigned long tv = prandom_u32() % idev->mc_maxdelay;
+ 
+ 	idev->mc_gq_running = 1;
+-	if (!mod_timer(&idev->mc_gq_timer, jiffies+tv+2))
+-		in6_dev_hold(idev);
++	if (in6_dev_hold_safe(idev)) {
++		if (mod_timer(&idev->mc_gq_timer, jiffies+tv+2))
++			in6_dev_put(idev);
++	}
+ }
+ 
+ static void mld_gq_stop_timer(struct inet6_dev *idev)
+@@ -1052,8 +1080,10 @@ static void mld_ifc_start_timer(struct inet6_dev *idev, unsigned long delay)
+ {
+ 	unsigned long tv = prandom_u32() % delay;
+ 
+-	if (!mod_timer(&idev->mc_ifc_timer, jiffies+tv+2))
+-		in6_dev_hold(idev);
++	if (in6_dev_hold_safe(idev)) {
++		if (mod_timer(&idev->mc_ifc_timer, jiffies+tv+2))
++			in6_dev_put(idev);
++	}
+ }
+ 
+ static void mld_ifc_stop_timer(struct inet6_dev *idev)
+@@ -1067,8 +1097,10 @@ static void mld_dad_start_timer(struct inet6_dev *idev, unsigned long delay)
+ {
+ 	unsigned long tv = prandom_u32() % delay;
+ 
+-	if (!mod_timer(&idev->mc_dad_timer, jiffies+tv+2))
+-		in6_dev_hold(idev);
++	if (in6_dev_hold_safe(idev)) {
++		if (mod_timer(&idev->mc_dad_timer, jiffies+tv+2))
++			in6_dev_put(idev);
++	}
+ }
+ 
+ static void mld_dad_stop_timer(struct inet6_dev *idev)
+@@ -1112,7 +1144,7 @@ static bool mld_xmarksources(struct ifmcaddr6 *pmc, int nsrcs,
+ 	int i, scount;
+ 
+ 	scount = 0;
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rcu(pmc, psf) {
+ 		if (scount == nsrcs)
+ 			break;
+ 		for (i = 0; i < nsrcs; i++) {
+@@ -1145,7 +1177,7 @@ static bool mld_marksources(struct ifmcaddr6 *pmc, int nsrcs,
+ 	/* mark INCLUDE-mode sources */
+ 
+ 	scount = 0;
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rcu(pmc, psf) {
+ 		if (scount == nsrcs)
+ 			break;
+ 		for (i = 0; i < nsrcs; i++) {
+@@ -1555,7 +1587,7 @@ mld_scount(struct ifmcaddr6 *pmc, int type, int gdeleted, int sdeleted)
+ 	struct ip6_sf_list *psf;
+ 	int scount = 0;
+ 
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rtnl(pmc, psf) {
+ 		if (!is_in(pmc, psf, type, gdeleted, sdeleted))
+ 			continue;
+ 		scount++;
+@@ -1614,7 +1646,7 @@ static struct sk_buff *mld_newpack(struct inet6_dev *idev, unsigned int mtu)
+ 	skb_reserve(skb, hlen);
+ 	skb_tailroom_reserve(skb, mtu, tlen);
+ 
+-	if (__ipv6_get_lladdr(idev, &addr_buf, IFA_F_TENTATIVE)) {
++	if (ipv6_get_lladdr(dev, &addr_buf, IFA_F_TENTATIVE)) {
+ 		/* <draft-ietf-magma-mld-source-05.txt>:
+ 		 * use unspecified address as the source address
+ 		 * when a valid link-local address is not available.
+@@ -1727,14 +1759,16 @@ static struct sk_buff *add_grhead(struct sk_buff *skb, struct ifmcaddr6 *pmc,
+ #define AVAILABLE(skb)	((skb) ? skb_availroom(skb) : 0)
+ 
+ static struct sk_buff *add_grec(struct sk_buff *skb, struct ifmcaddr6 *pmc,
+-	int type, int gdeleted, int sdeleted, int crsend)
++				int type, int gdeleted, int sdeleted,
++				int crsend)
+ {
++	struct ip6_sf_list *psf, *psf_prev, *psf_next;
++	int scount, stotal, first, isquery, truncate;
++	struct ip6_sf_list __rcu **psf_list;
+ 	struct inet6_dev *idev = pmc->idev;
+ 	struct net_device *dev = idev->dev;
+-	struct mld2_report *pmr;
+ 	struct mld2_grec *pgr = NULL;
+-	struct ip6_sf_list *psf, *psf_next, *psf_prev, **psf_list;
+-	int scount, stotal, first, isquery, truncate;
++	struct mld2_report *pmr;
+ 	unsigned int mtu;
+ 
+ 	if (pmc->mca_flags & MAF_NOREPORT)
+@@ -1753,7 +1787,7 @@ static struct sk_buff *add_grec(struct sk_buff *skb, struct ifmcaddr6 *pmc,
+ 
+ 	psf_list = sdeleted ? &pmc->mca_tomb : &pmc->mca_sources;
+ 
+-	if (!*psf_list)
++	if (!rcu_access_pointer(*psf_list))
+ 		goto empty_source;
+ 
+ 	pmr = skb ? (struct mld2_report *)skb_transport_header(skb) : NULL;
+@@ -1769,10 +1803,12 @@ static struct sk_buff *add_grec(struct sk_buff *skb, struct ifmcaddr6 *pmc,
+ 	}
+ 	first = 1;
+ 	psf_prev = NULL;
+-	for (psf = *psf_list; psf; psf = psf_next) {
++	for (psf = rtnl_dereference(*psf_list);
++	     psf;
++	     psf = psf_next) {
+ 		struct in6_addr *psrc;
+ 
+-		psf_next = psf->sf_next;
++		psf_next = rtnl_dereference(psf->sf_next);
+ 
+ 		if (!is_in(pmc, psf, type, gdeleted, sdeleted) && !crsend) {
+ 			psf_prev = psf;
+@@ -1819,10 +1855,12 @@ static struct sk_buff *add_grec(struct sk_buff *skb, struct ifmcaddr6 *pmc,
+ 			psf->sf_crcount--;
+ 			if ((sdeleted || gdeleted) && psf->sf_crcount == 0) {
+ 				if (psf_prev)
+-					psf_prev->sf_next = psf->sf_next;
++					rcu_assign_pointer(psf_prev->sf_next,
++							   rtnl_dereference(psf->sf_next));
+ 				else
+-					*psf_list = psf->sf_next;
+-				kfree(psf);
++					rcu_assign_pointer(*psf_list,
++							   rtnl_dereference(psf->sf_next));
++				kfree_rcu(psf, rcu);
+ 				continue;
+ 			}
+ 		}
+@@ -1886,21 +1924,26 @@ static void mld_send_report(struct inet6_dev *idev, struct ifmcaddr6 *pmc)
+ /*
+  * remove zero-count source records from a source filter list
+  */
+-static void mld_clear_zeros(struct ip6_sf_list **ppsf)
++static void mld_clear_zeros(struct ip6_sf_list __rcu **ppsf)
+ {
+ 	struct ip6_sf_list *psf_prev, *psf_next, *psf;
+ 
+ 	psf_prev = NULL;
+-	for (psf = *ppsf; psf; psf = psf_next) {
+-		psf_next = psf->sf_next;
++	for (psf = rtnl_dereference(*ppsf);
++	     psf;
++	     psf = psf_next) {
++		psf_next = rtnl_dereference(psf->sf_next);
+ 		if (psf->sf_crcount == 0) {
+ 			if (psf_prev)
+-				psf_prev->sf_next = psf->sf_next;
++				rcu_assign_pointer(psf_prev->sf_next,
++						   rtnl_dereference(psf->sf_next));
+ 			else
+-				*ppsf = psf->sf_next;
+-			kfree(psf);
+-		} else
++				rcu_assign_pointer(*ppsf,
++						   rtnl_dereference(psf->sf_next));
++			kfree_rcu(psf, rcu);
++		} else {
+ 			psf_prev = psf;
++		}
+ 	}
+ }
+ 
+@@ -1934,8 +1977,9 @@ static void mld_send_cr(struct inet6_dev *idev)
+ 				mld_clear_zeros(&pmc->mca_sources);
+ 			}
+ 		}
+-		if (pmc->mca_crcount == 0 && !pmc->mca_tomb &&
+-		    !pmc->mca_sources) {
++		if (pmc->mca_crcount == 0 &&
++		    !rcu_access_pointer(pmc->mca_tomb) &&
++		    !rcu_access_pointer(pmc->mca_sources)) {
+ 			if (pmc_prev)
+ 				pmc_prev->next = pmc_next;
+ 			else
+@@ -2131,7 +2175,7 @@ static int ip6_mc_del1_src(struct ifmcaddr6 *pmc, int sfmode,
+ 	int rv = 0;
+ 
+ 	psf_prev = NULL;
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rtnl(pmc, psf) {
+ 		if (ipv6_addr_equal(&psf->sf_addr, psfsrc))
+ 			break;
+ 		psf_prev = psf;
+@@ -2146,17 +2190,22 @@ static int ip6_mc_del1_src(struct ifmcaddr6 *pmc, int sfmode,
+ 
+ 		/* no more filters for this source */
+ 		if (psf_prev)
+-			psf_prev->sf_next = psf->sf_next;
++			rcu_assign_pointer(psf_prev->sf_next,
++					   rtnl_dereference(psf->sf_next));
+ 		else
+-			pmc->mca_sources = psf->sf_next;
++			rcu_assign_pointer(pmc->mca_sources,
++					   rtnl_dereference(psf->sf_next));
++
+ 		if (psf->sf_oldin && !(pmc->mca_flags & MAF_NOREPORT) &&
+ 		    !mld_in_v1_mode(idev)) {
+ 			psf->sf_crcount = idev->mc_qrv;
+-			psf->sf_next = pmc->mca_tomb;
+-			pmc->mca_tomb = psf;
++			rcu_assign_pointer(psf->sf_next,
++					   rtnl_dereference(pmc->mca_tomb));
++			rcu_assign_pointer(pmc->mca_tomb, psf);
+ 			rv = 1;
+-		} else
+-			kfree(psf);
++		} else {
++			kfree_rcu(psf, rcu);
++		}
+ 	}
+ 	return rv;
+ }
+@@ -2208,7 +2257,7 @@ static int ip6_mc_del_src(struct inet6_dev *idev, const struct in6_addr *pmca,
+ 		pmc->mca_sfmode = MCAST_INCLUDE;
+ 		pmc->mca_crcount = idev->mc_qrv;
+ 		idev->mc_ifc_count = pmc->mca_crcount;
+-		for (psf = pmc->mca_sources; psf; psf = psf->sf_next)
++		for_each_psf_rtnl(pmc, psf)
+ 			psf->sf_crcount = 0;
+ 		mld_ifc_event(pmc->idev);
+ 	} else if (sf_setstate(pmc) || changerec)
+@@ -2227,7 +2276,7 @@ static int ip6_mc_add1_src(struct ifmcaddr6 *pmc, int sfmode,
+ 	struct ip6_sf_list *psf, *psf_prev;
+ 
+ 	psf_prev = NULL;
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rtnl(pmc, psf) {
+ 		if (ipv6_addr_equal(&psf->sf_addr, psfsrc))
+ 			break;
+ 		psf_prev = psf;
+@@ -2239,9 +2288,10 @@ static int ip6_mc_add1_src(struct ifmcaddr6 *pmc, int sfmode,
+ 
+ 		psf->sf_addr = *psfsrc;
+ 		if (psf_prev) {
+-			psf_prev->sf_next = psf;
+-		} else
+-			pmc->mca_sources = psf;
++			rcu_assign_pointer(psf_prev->sf_next, psf);
++		} else {
++			rcu_assign_pointer(pmc->mca_sources, psf);
++		}
+ 	}
+ 	psf->sf_count[sfmode]++;
+ 	return 0;
+@@ -2252,13 +2302,15 @@ static void sf_markstate(struct ifmcaddr6 *pmc)
+ 	struct ip6_sf_list *psf;
+ 	int mca_xcount = pmc->mca_sfcount[MCAST_EXCLUDE];
+ 
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next)
++	for_each_psf_rtnl(pmc, psf) {
+ 		if (pmc->mca_sfcount[MCAST_EXCLUDE]) {
+ 			psf->sf_oldin = mca_xcount ==
+ 				psf->sf_count[MCAST_EXCLUDE] &&
+ 				!psf->sf_count[MCAST_INCLUDE];
+-		} else
++		} else {
+ 			psf->sf_oldin = psf->sf_count[MCAST_INCLUDE] != 0;
++		}
++	}
+ }
+ 
+ static int sf_setstate(struct ifmcaddr6 *pmc)
+@@ -2269,7 +2321,7 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
+ 	int new_in, rv;
+ 
+ 	rv = 0;
+-	for (psf = pmc->mca_sources; psf; psf = psf->sf_next) {
++	for_each_psf_rtnl(pmc, psf) {
+ 		if (pmc->mca_sfcount[MCAST_EXCLUDE]) {
+ 			new_in = mca_xcount == psf->sf_count[MCAST_EXCLUDE] &&
+ 				!psf->sf_count[MCAST_INCLUDE];
+@@ -2279,8 +2331,7 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
+ 			if (!psf->sf_oldin) {
+ 				struct ip6_sf_list *prev = NULL;
+ 
+-				for (dpsf = pmc->mca_tomb; dpsf;
+-				     dpsf = dpsf->sf_next) {
++				for_each_psf_tomb(pmc, dpsf) {
+ 					if (ipv6_addr_equal(&dpsf->sf_addr,
+ 					    &psf->sf_addr))
+ 						break;
+@@ -2288,10 +2339,12 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
+ 				}
+ 				if (dpsf) {
+ 					if (prev)
+-						prev->sf_next = dpsf->sf_next;
++						rcu_assign_pointer(prev->sf_next,
++								   rtnl_dereference(dpsf->sf_next));
+ 					else
+-						pmc->mca_tomb = dpsf->sf_next;
+-					kfree(dpsf);
++						rcu_assign_pointer(pmc->mca_tomb,
++								   rtnl_dereference(dpsf->sf_next));
++					kfree_rcu(dpsf, rcu);
+ 				}
+ 				psf->sf_crcount = qrv;
+ 				rv++;
+@@ -2302,7 +2355,8 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
+ 			 * add or update "delete" records if an active filter
+ 			 * is now inactive
+ 			 */
+-			for (dpsf = pmc->mca_tomb; dpsf; dpsf = dpsf->sf_next)
++
++			for_each_psf_tomb(pmc, dpsf)
+ 				if (ipv6_addr_equal(&dpsf->sf_addr,
+ 				    &psf->sf_addr))
+ 					break;
+@@ -2311,9 +2365,9 @@ static int sf_setstate(struct ifmcaddr6 *pmc)
+ 				if (!dpsf)
+ 					continue;
+ 				*dpsf = *psf;
+-				/* pmc->mca_lock held by callers */
+-				dpsf->sf_next = pmc->mca_tomb;
+-				pmc->mca_tomb = dpsf;
++				rcu_assign_pointer(dpsf->sf_next,
++						   rtnl_dereference(pmc->mca_tomb));
++				rcu_assign_pointer(pmc->mca_tomb, dpsf);
+ 			}
+ 			dpsf->sf_crcount = qrv;
+ 			rv++;
+@@ -2376,7 +2430,7 @@ static int ip6_mc_add_src(struct inet6_dev *idev, const struct in6_addr *pmca,
+ 
+ 		pmc->mca_crcount = idev->mc_qrv;
+ 		idev->mc_ifc_count = pmc->mca_crcount;
+-		for (psf = pmc->mca_sources; psf; psf = psf->sf_next)
++		for_each_psf_rtnl(pmc, psf)
+ 			psf->sf_crcount = 0;
+ 		mld_ifc_event(idev);
+ 	} else if (sf_setstate(pmc))
+@@ -2390,16 +2444,20 @@ static void ip6_mc_clear_src(struct ifmcaddr6 *pmc)
+ {
+ 	struct ip6_sf_list *psf, *nextpsf;
+ 
+-	for (psf = pmc->mca_tomb; psf; psf = nextpsf) {
+-		nextpsf = psf->sf_next;
+-		kfree(psf);
++	for (psf = rtnl_dereference(pmc->mca_tomb);
++	     psf;
++	     psf = nextpsf) {
++		nextpsf = rtnl_dereference(psf->sf_next);
++		kfree_rcu(psf, rcu);
+ 	}
+-	pmc->mca_tomb = NULL;
+-	for (psf = pmc->mca_sources; psf; psf = nextpsf) {
+-		nextpsf = psf->sf_next;
+-		kfree(psf);
++	RCU_INIT_POINTER(pmc->mca_tomb, NULL);
++	for (psf = rtnl_dereference(pmc->mca_sources);
++	     psf;
++	     psf = nextpsf) {
++		nextpsf = rtnl_dereference(psf->sf_next);
++		kfree_rcu(psf, rcu);
+ 	}
+-	pmc->mca_sources = NULL;
++	RCU_INIT_POINTER(pmc->mca_sources, NULL);
+ 	pmc->mca_sfmode = MCAST_EXCLUDE;
+ 	pmc->mca_sfcount[MCAST_INCLUDE] = 0;
+ 	pmc->mca_sfcount[MCAST_EXCLUDE] = 1;
+@@ -2803,7 +2861,7 @@ static inline struct ip6_sf_list *igmp6_mcf_get_first(struct seq_file *seq)
+ 		im = idev->mc_list;
+ 		if (likely(im)) {
+ 			spin_lock_bh(&im->mca_lock);
+-			psf = im->mca_sources;
++			psf = rcu_dereference(im->mca_sources);
+ 			if (likely(psf)) {
+ 				state->im = im;
+ 				state->idev = idev;
+@@ -2820,7 +2878,7 @@ static struct ip6_sf_list *igmp6_mcf_get_next(struct seq_file *seq, struct ip6_s
+ {
+ 	struct igmp6_mcf_iter_state *state = igmp6_mcf_seq_private(seq);
+ 
+-	psf = psf->sf_next;
++	psf = rcu_dereference(psf->sf_next);
+ 	while (!psf) {
+ 		spin_unlock_bh(&state->im->mca_lock);
+ 		state->im = state->im->next;
+@@ -2842,7 +2900,7 @@ static struct ip6_sf_list *igmp6_mcf_get_next(struct seq_file *seq, struct ip6_s
+ 		if (!state->im)
+ 			break;
+ 		spin_lock_bh(&state->im->mca_lock);
+-		psf = state->im->mca_sources;
++		psf = rcu_dereference(state->im->mca_sources);
+ 	}
+ out:
+ 	return psf;
+diff --git a/security/inode.c b/security/inode.c
+index 331ac0bc5..dbe1273dd 100644
+--- a/security/inode.c
++++ b/security/inode.c
+@@ -136,7 +136,7 @@ static struct dentry *securityfs_create_dentry(const char *name, umode_t mode,
+ 	dir = d_inode(parent);
+ 
+ 	inode_lock(dir);
+-	dentry = lookup_one_len2(name, mount, parent, strlen(name));
++	dentry = lookup_one_len(name, parent, strlen(name));
+ 	if (IS_ERR(dentry))
+ 		goto out;
+ 
