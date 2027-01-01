@@ -1,0 +1,166 @@
+diff --git a/include/linux/fs_types.h b/include/linux/fs_types.h
+new file mode 100644
+index 000000000..548167911
+--- /dev/null
++++ b/include/linux/fs_types.h
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_FS_TYPES_H
++#define _LINUX_FS_TYPES_H
++
++/*
++ * This is a header for the common implementation of dirent
++ * to fs on-disk file type conversion.  Although the fs on-disk
++ * bits are specific to every file system, in practice, many
++ * file systems use the exact same on-disk format to describe
++ * the lower 3 file type bits that represent the 7 POSIX file
++ * types.
++ *
++ * It is important to note that the definitions in this
++ * header MUST NOT change. This would break both the
++ * userspace ABI and the on-disk format of filesystems
++ * using this code.
++ *
++ * All those file systems can use this generic code for the
++ * conversions.
++ */
++
++/*
++ * struct dirent file types
++ * exposed to user via getdents(2), readdir(3)
++ *
++ * These match bits 12..15 of stat.st_mode
++ * (ie "(i_mode >> 12) & 15").
++ */
++#define S_DT_SHIFT	12
++#define S_DT(mode)	(((mode) & S_IFMT) >> S_DT_SHIFT)
++#define S_DT_MASK	(S_IFMT >> S_DT_SHIFT)
++
++/* these are defined by POSIX and also present in glibc's dirent.h */
++#define DT_UNKNOWN	0
++#define DT_FIFO		1
++#define DT_CHR		2
++#define DT_DIR		4
++#define DT_BLK		6
++#define DT_REG		8
++#define DT_LNK		10
++#define DT_SOCK		12
++#define DT_WHT		14
++
++#define DT_MAX		(S_DT_MASK + 1) /* 16 */
++
++/*
++ * fs on-disk file types.
++ * Only the low 3 bits are used for the POSIX file types.
++ * Other bits are reserved for fs private use.
++ * These definitions are shared and used by multiple filesystems,
++ * and MUST NOT change under any circumstances.
++ *
++ * Note that no fs currently stores the whiteout type on-disk,
++ * so whiteout dirents are exposed to user as DT_CHR.
++ */
++#define FT_UNKNOWN	0
++#define FT_REG_FILE	1
++#define FT_DIR		2
++#define FT_CHRDEV	3
++#define FT_BLKDEV	4
++#define FT_FIFO		5
++#define FT_SOCK		6
++#define FT_SYMLINK	7
++
++#define FT_MAX		8
++
++/*
++ * declarations for helper functions, accompanying implementation
++ * is in fs/fs_types.c
++ */
++extern unsigned char fs_ftype_to_dtype(unsigned int filetype);
++extern unsigned char fs_umode_to_ftype(umode_t mode);
++extern unsigned char fs_umode_to_dtype(umode_t mode);
++
++#endif
+diff --git a/include/uapi/linux/capability.h b/include/uapi/linux/capability.h
+index 5fa5aac3f..ecd623eea 100644
+--- a/include/uapi/linux/capability.h
++++ b/include/uapi/linux/capability.h
+@@ -405,7 +405,14 @@ struct vfs_ns_cap_data {
+  */
+ #define CAP_BPF			39
+ 
+-#define CAP_LAST_CAP         CAP_BPF
++
++/* Allow checkpoint/restore related operations */
++/* Allow PID selection during clone3() */
++/* Allow writing to ns_last_pid */
++
++#define CAP_CHECKPOINT_RESTORE	40
++
++#define CAP_LAST_CAP         CAP_CHECKPOINT_RESTORE
+ 
+ #define cap_valid(x) ((x) >= 0 && (x) <= CAP_LAST_CAP)
+ 
+diff --git a/include/uapi/linux/nexthop.h b/include/uapi/linux/nexthop.h
+new file mode 100644
+index 000000000..2d4a1e784
+--- /dev/null
++++ b/include/uapi/linux/nexthop.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_NEXTHOP_H
++#define _UAPI_LINUX_NEXTHOP_H
++
++#include <linux/types.h>
++
++struct nhmsg {
++	unsigned char	nh_family;
++	unsigned char	nh_scope;     /* return only */
++	unsigned char	nh_protocol;  /* Routing protocol that installed nh */
++	unsigned char	resvd;
++	unsigned int	nh_flags;     /* RTNH_F flags */
++};
++
++/* entry in a nexthop group */
++struct nexthop_grp {
++	__u32	id;	  /* nexthop id - must exist */
++	__u8	weight;   /* weight of this nexthop */
++	__u8	resvd1;
++	__u16	resvd2;
++};
++
++enum {
++	NEXTHOP_GRP_TYPE_MPATH,  /* default type if not specified */
++	__NEXTHOP_GRP_TYPE_MAX,
++};
++
++#define NEXTHOP_GRP_TYPE_MAX (__NEXTHOP_GRP_TYPE_MAX - 1)
++
++enum {
++	NHA_UNSPEC,
++	NHA_ID,		/* u32; id for nexthop. id == 0 means auto-assign */
++
++	NHA_GROUP,	/* array of nexthop_grp */
++	NHA_GROUP_TYPE,	/* u16 one of NEXTHOP_GRP_TYPE */
++	/* if NHA_GROUP attribute is added, no other attributes can be set */
++
++	NHA_BLACKHOLE,	/* flag; nexthop used to blackhole packets */
++	/* if NHA_BLACKHOLE is added, OIF, GATEWAY, ENCAP can not be set */
++
++	NHA_OIF,	/* u32; nexthop device */
++	NHA_GATEWAY,	/* be32 (IPv4) or in6_addr (IPv6) gw address */
++	NHA_ENCAP_TYPE, /* u16; lwt encap type */
++	NHA_ENCAP,	/* lwt encap data */
++
++	/* NHA_OIF can be appended to dump request to return only
++	 * nexthops using given device
++	 */
++	NHA_GROUPS,	/* flag; only return nexthop groups in dump */
++	NHA_MASTER,	/* u32;  only return nexthops with given master dev */
++
++	NHA_FDB,	/* flag; nexthop belongs to a bridge fdb */
++	/* if NHA_FDB is added, OIF, BLACKHOLE, ENCAP cannot be set */
++
++	__NHA_MAX,
++};
++
++#define NHA_MAX	(__NHA_MAX - 1)
++#endif
